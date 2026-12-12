@@ -41,7 +41,7 @@
     "test": "npm run build && node --test dist/test/*.test.js"
   },
   "dependencies": {
-    "@sparkray/sdk": "^0.1.0",
+    "@sparkray/sdk": "^0.2.0",
     "commander": "15.0.0"
   },
   "devDependencies": {

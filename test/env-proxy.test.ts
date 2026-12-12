@@ -95,8 +95,9 @@ void test(
     try {
       const { code, stderr } = await runCli({ HTTPS_PROXY: proxy.url });
       assert.deepEqual(proxy.tunnels, ["api.sparkray.invalid:443"]);
-      // The failure still reaches the user through the restarted process, exit status included.
-      assert.equal(code, 1);
+      // The failure still reaches the user through the restarted process, exit status included
+      // (11 = network failure).
+      assert.equal(code, 11);
       assert.match(stderr, /Error: network request failed/);
       // The experimental-feature notice is suppressed; it would print on every command.
       assert.doesNotMatch(stderr, /EnvHttpProxyAgent|UNDICI-EHPA/);
@@ -114,7 +115,7 @@ void test(
     try {
       const { code } = await runCli({ HTTPS_PROXY: proxy.url, NODE_USE_ENV_PROXY: "0" });
       assert.deepEqual(proxy.tunnels, []);
-      assert.equal(code, 1);
+      assert.equal(code, 11);
     } finally {
       proxy.server.close();
     }

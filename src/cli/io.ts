@@ -2,18 +2,26 @@ import { readFile } from "node:fs/promises";
 import { extname } from "node:path";
 import { createInterface } from "node:readline/promises";
 
-import { SparkRayApiError } from "@sparkray/sdk";
-import type {
-  Asset,
-  AssetCharacter,
-  AssetCharacterList,
-  AssetList,
-  AssetPlan,
-  AssetUsage,
-  ServiceStatus,
-  TaskRecord,
-  UploadContentType,
+import {
+  collectOutputFiles,
+  isReviewPending,
+  SparkRayApiError,
+  SparkRayBudgetExceededError,
+  SparkRayConcurrencyLimitError,
+  SparkRayIdempotencyConflictError,
+  SparkRayPermissionError,
+  SparkRayPriceChangedError,
+  SparkRayPricingUnavailableError,
+  SparkRayQuoteUnusableError,
+  SparkRayStreamInterruptedError,
+  SparkRayTaskFailedError,
+  SparkRayWaitTimeoutError,
 } from "@sparkray/sdk";
+import type { Asset, AssetList, ServiceStatus, TaskRecord, UploadContentType } from "@sparkray/sdk";
+
+import { CliSpendRefusedError, CliUsageError, isMissingApiKeyError } from "./exit-codes.js";
+
+export { isMissingApiKeyError };
 
 export const MAX_CLI_INPUT_BYTES = 1_048_576;
 
@@ -42,7 +50,10 @@ export function defaultCliIo(): CliIo {
       return chunks.join("");
     },
     confirm: async (message) => {
-      const prompt = createInterface({ input: process.stdin, output: process.stderr });
+      const prompt = createInterface({
+        input: process.stdin,
+        output: process.stderr,
+      });
       try {
         const answer = await prompt.question(`${message} Continue? [y/N] `);
         return /^(?:y|yes)$/i.test(answer.trim());
@@ -154,65 +165,36 @@ function describeApiKeyState(env: NodeJS.ProcessEnv): string {
   return "SPARKRAY_API_KEY is set with the right prefix, so the key itself is revoked, expired, or from another account.";
 }
 
-/**
- * A 403 has four unrelated causes, and the business code is the only thing that tells them apart.
- *
- * This used to answer every 403 with "check the key's model and IP allowlists". For an account whose
- * email is not verified yet (`40310`) or a request from a region the service is not offered in
- * (`40303`), that sends people to a settings page where nothing is wrong. A 403 without any business
- * code almost certainly did not come from SparkRay: the SDK only fills `code` from the platform's
- * own envelope, which always carries one, so an empty one means a proxy, VPN or gateway answered
- * first, and the allowlists are just as irrelevant.
- */
-function describeForbidden(code: number | undefined): string {
-  switch (code) {
-    case 40301:
-      return "Next: this key may not call this model. Check the key's model restrictions at https://sparkray.ai/console/keys.";
-    case 40302:
-      return "Next: this network address is not on the key's IP allowlist. Add it, or use a key without one, at https://sparkray.ai/console/keys.";
-    case 40303:
-      return "Next: SparkRay is not offered in the region this request came from. Changing keys or settings does not change that.";
-    case 40310:
-      return "Next: verify your account email first. Open the link we sent when you signed up, or send a new one from https://sparkray.ai/console; the key works as soon as the address is verified.";
-    case undefined:
-      return "Next: this refusal carries no SparkRay error code, so something in between most likely answered. Check any proxy, VPN or corporate gateway between this machine and api.sparkray.ai.";
-    default:
-      return "Next: this key is not allowed to do that. Check its model allowlist and IP allowlist at https://sparkray.ai/console/keys.";
+/** A 403 is never a balance problem; the SDK already tells its causes apart. */
+function describeForbidden(error: SparkRayApiError): string {
+  if (error instanceof SparkRayPermissionError) {
+    switch (error.kind) {
+      case "model_not_allowed":
+        return "Next: this key may not call this model. Check the key's model restrictions at https://sparkray.ai/console/keys.";
+      case "ip_not_allowed":
+        return "Next: this network address is not on the key's IP allowlist. Add it, or use a key without one, at https://sparkray.ai/console/keys.";
+      case "missing_capability":
+        return "Next: give this key the permission named above, or use a key that has it, at https://sparkray.ai/console/keys. Topping up does not change permissions.";
+      default:
+        break;
+    }
   }
+  if (error.dialect === "foreign") {
+    return "Next: this refusal did not come from SparkRay, so something in between most likely answered. Check any proxy, VPN or corporate gateway between this machine and api.sparkray.ai.";
+  }
+  return "Next: this key is not allowed to do that. Check its permissions, model restrictions and IP allowlist at https://sparkray.ai/console/keys.";
 }
 
-/**
- * With no key, the SDK throws a plain TypeError (`SPARKRAY_API_KEY is required for authenticated API
- * operations`) before any request goes out.
- *
- * It is not a `SparkRayApiError`, which used to mean no `Next:` line and an unenlightening `TypeError`
- * as the type under `--json`. It is recognised by its message prefix: that sentence is fixed in the
- * SDK, the CLI's tests pin it against the real SDK, and a reworded SDK turns this red first.
- */
-export function isMissingApiKeyError(error: unknown): error is TypeError {
-  return error instanceof TypeError && error.message.startsWith("SPARKRAY_API_KEY is required");
+/** Which command failed, so a hint can depend on it: an asset 404 is not an unknown model. */
+export interface NextStepContext {
+  /** An `assets` command. */
+  assets?: boolean;
 }
 
 /**
  * The server's message says what happened; the terminal still owes a sentence about what to do now.
- *
- * Everything a CLI offers over raw HTTP comes from knowing the context: whether the key is exported,
- * whether its prefix is right, how many seconds `Retry-After` asked for. The README says all of
- * this, but whoever is reading is in a terminal right now, not in the README.
+ * Printed only in human-readable mode, never under `--json`.
  */
-/**
- * Which command failed, so a hint can depend on it: an asset 403 is not a model 403, and a 404
- * from a character or a folder is not an unknown model.
- */
-export interface NextStepContext {
-  /** An `assets` or `characters` command. */
-  assets?: boolean;
-  /** A `characters` command. */
-  characters?: boolean;
-  /** `assets list` with `--folder`. */
-  folder?: boolean;
-}
-
 export function describeNextStep(
   error: unknown,
   env: NodeJS.ProcessEnv,
@@ -225,28 +207,55 @@ export function describeNextStep(
       "Create a key at https://sparkray.ai/console/keys. `sparkray status` and `sparkray docs search` work without one."
     );
   }
+  if (error instanceof SparkRayWaitTimeoutError) {
+    return `Next: the task keeps running and is billed normally. Resume with \`sparkray wait ${error.taskId}\` or check it with \`sparkray get ${error.taskId}\`. Do not run the create again.`;
+  }
+  if (error instanceof SparkRayTaskFailedError) {
+    return `Next: \`sparkray get ${error.taskId}\` shows the full record. \`sparkray retry ${error.taskId}\` creates a new paid task.`;
+  }
+  if (error instanceof SparkRayStreamInterruptedError) {
+    return `Next: the stream ended before it finished${error.taskId ? ` (task ${error.taskId})` : ""}. Running chat again is a second paid request.`;
+  }
+  if (error instanceof SparkRayQuoteUnusableError || error instanceof SparkRayBudgetExceededError) {
+    return "Next: nothing was created. `sparkray quote <model> --input ...` shows the price for this exact input.";
+  }
+  if (error instanceof SparkRayPriceChangedError) {
+    return "Next: nothing was created. Quote again with `sparkray quote` and decide on the new price; the CLI never resubmits at a higher price.";
+  }
+  if (error instanceof SparkRayPricingUnavailableError) {
+    return "Next: pricing is temporarily unavailable, so nothing was created. Try again shortly.";
+  }
+  if (error instanceof SparkRayConcurrencyLimitError) {
+    return "Next: too many of your tasks are running. Wait for one to finish; retrying sooner does not help.";
+  }
+  if (error instanceof SparkRayIdempotencyConflictError) {
+    return "Next: this idempotency key was already used for a different request. A changed request needs a new --idempotency-key.";
+  }
   if (!(error instanceof SparkRayApiError)) return undefined;
-  const assetStep = describeAssetNextStep(error, context);
-  if (assetStep) return assetStep;
+  if (context.assets === true && error.status === 404) {
+    return "Next: check the asset id. `sparkray assets list` shows the assets this key's library holds; a deleted asset is gone for good.";
+  }
   switch (error.status) {
     case 400:
-      return "Next: re-read the schema with `sparkray models get <model>` and build --input-json from it. One unknown field is a 400.";
+      return "Next: re-read the schema with `sparkray models get <model>` and build --input from it.";
     case 401:
       return `Next: ${describeApiKeyState(env)} Create or rotate a key at https://sparkray.ai/console/keys.`;
     case 402:
       return "Next: top up, or raise the key's spend cap, at https://sparkray.ai/console. Asking again does not change a balance or a cap.";
     case 403:
-      return describeForbidden(error.code);
+      return describeForbidden(error);
     case 404:
-      return "Next: check the id. Model ids read <maker>/<model>/<task>; `sparkray models list` shows what this account can call today.";
+      return "Next: check the id. A key only sees the tasks it created itself; `sparkray models list` shows the models this account can call.";
     case 409:
-      return "Next: the quote expired or the request changed. Quote again, or replay the original request with its original --idempotency-key.";
+      return "Next: the request conflicts with the task's current state. `sparkray get <task-id>` shows it.";
+    case 410:
+      return "Next: this output is no longer available.";
     case 413:
-      return "Next: the body is too large. Upload the media with `sparkray files upload` and send the returned sparkray:// URI instead.";
+      return "Next: the body is too large. Upload the media with `sparkray upload` and send the returned sparkray:// URI instead.";
     case 429: {
       const wait =
         error.retryAfterSeconds === undefined
-          ? "after the Retry-After delay"
+          ? "after a short backoff"
           : `in ${error.retryAfterSeconds}s (Retry-After)`;
       return `Next: back off and retry ${wait}. The limit counts per account, so creating more keys does not raise it.`;
     }
@@ -258,49 +267,9 @@ export function describeNextStep(
   }
 }
 
-/**
- * The asset library says why it refused in `reason`, which is more precise than the HTTP status:
- * a 400 there is a plan limit, not a malformed input, and the generic 400 hint would send the
- * reader to model schemas. Unknown reasons fall through to the status-based hints.
- */
-function describeAssetNextStep(error: SparkRayApiError, context: NextStepContext): string | undefined {
-  const assetCommand = context.assets === true || context.characters === true;
-  switch (error.reason) {
-    case "asset_library_locked":
-      return "Next: the asset library opens with the owner's first top-up. `sparkray assets usage` shows each plan and what it takes; the owner tops up at https://sparkray.ai/console. Assets already saved stay usable.";
-    case "asset_library_full":
-      return "Next: the plan's storage or item count is used up. Delete assets you no longer need with `sparkray assets delete <id>`, or have the owner top up to reach the next plan; `sparkray assets usage` shows both.";
-    case "asset_file_too_large":
-      return "Next: this file is above the plan's per-file limit. `sparkray assets usage` shows the limit and what the next plan allows.";
-    case "asset_daily_limit": {
-      const wait =
-        error.retryAfterSeconds === undefined
-          ? "after the Retry-After delay"
-          : `in ${error.retryAfterSeconds}s (Retry-After)`;
-      return `Next: today's allowance of new assets is used up; it resets at 00:00 UTC. Try again ${wait}. Saved assets keep working, and deleting one does not give the allowance back.`;
-    }
-    case "asset_storage_full":
-      return "Next: storage is temporarily full across the platform and nothing was saved. Retry later.";
-    case "asset_permission_denied":
-      return "Next: your role in this team does not allow that change. Billing and readonly members can only read and use assets, and developers can rename, favorite or delete only what they saved; ask a team owner or admin. `sparkray assets usage` shows the role this key acts with.";
-    case "asset_workspace_forbidden":
-      return "Next: this key cannot reach that library, for example because the member who created this team key has left the team. Use a key created in the workspace whose library you need, at https://sparkray.ai/console/keys.";
-    case "asset_entity_name_taken":
-      return "Next: the library already has a character with that name (ignoring case). Pick another name on the Assets page at https://sparkray.ai/assets.";
-  }
-  if (assetCommand && error.status === 403) {
-    return "Next: this key may not do that in its asset library. `sparkray assets usage` shows which library the key reaches and its role; manage keys at https://sparkray.ai/console/keys.";
-  }
-  if (context.characters === true && error.status === 404) {
-    return "Next: check the character id. `sparkray characters list` shows the characters this key's library holds.";
-  }
-  if (context.folder === true && error.status === 404) {
-    return "Next: check the folder id. Folders are created on the Assets page at https://sparkray.ai/assets, and one from another library is not found.";
-  }
-  if (assetCommand && error.status === 404) {
-    return "Next: check the asset id. `sparkray assets list` shows the assets this key's library holds; a deleted asset is gone for good.";
-  }
-  return undefined;
+function describeAssetLine(asset: Asset): string {
+  const favorite = asset.favorite === true ? "  (favorite)" : "";
+  return `${asset.uri}  ${asset.kind}  ${formatBytes(asset.bytes)}  ${asset.name}${favorite}`;
 }
 
 const BYTE_UNITS = ["KB", "MB", "GB", "TB"] as const;
@@ -319,74 +288,16 @@ export function formatBytes(bytes: number): string {
   return `${rounded} ${unit}`;
 }
 
-function describeAssetLine(asset: Asset): string {
-  const favorite = asset.favorite === true ? "  (favorite)" : "";
-  return `${asset.uri}  ${asset.kind}  ${formatBytes(asset.bytes)}  ${asset.name}${favorite}`;
-}
-
 /** One line per asset, led by the reference you paste into a model input. */
-export function describeAssetList(page: AssetList): string[] {
+export function describeAssetList(page: Pick<AssetList, "items">): string[] {
   if (page.items.length === 0) return ["No saved assets match."];
-  const lines = page.items.map(describeAssetLine);
-  if (page.nextCursor) {
-    lines.push(`More assets: run the same command with --cursor ${page.nextCursor}, or add --all.`);
-  }
-  return lines;
+  return page.items.map(describeAssetLine);
 }
 
 export function describeFavoriteChange(asset: Asset): string[] {
   return [
     `${asset.favorite === true ? "Marked as a favorite" : "No longer a favorite"}: ${describeAssetLine(asset)}`,
   ];
-}
-
-function characterImageCount(character: AssetCharacter): string {
-  return `${character.count} ${character.count === 1 ? "image" : "images"}`;
-}
-
-/** The references a character stands for, in order, as one JSON array ready to paste. */
-function characterReferences(character: AssetCharacter): string {
-  return JSON.stringify(character.assets.map((image) => image.uri));
-}
-
-/** One block per character: its id and name, then its images as pasteable references. */
-export function describeCharacterList(page: AssetCharacterList): string[] {
-  if (page.items.length === 0) {
-    return [
-      "No characters in this key's library. Create them on the Assets page at https://sparkray.ai/assets.",
-    ];
-  }
-  const lines: string[] = [];
-  for (const character of page.items) {
-    lines.push(`${character.id}  ${character.name}  ${characterImageCount(character)}`);
-    lines.push(`  ${characterReferences(character)}`);
-  }
-  if (page.nextCursor) {
-    lines.push(
-      `More characters: run the same command with --cursor ${page.nextCursor}, or add --all.`,
-    );
-  }
-  return lines;
-}
-
-/** A character's images in order, then the array of references to put in a model input. */
-export function describeCharacter(character: AssetCharacter): string[] {
-  const lines = [`${character.name}  ${character.id}  ${characterImageCount(character)}`];
-  if (character.note) lines.push(`Note: ${character.note}`);
-  if (character.assets.length === 0) {
-    lines.push(
-      "This character has no images yet. Add them on the Assets page at https://sparkray.ai/assets.",
-    );
-    return lines;
-  }
-  character.assets.forEach((image, index) => {
-    lines.push(`${index + 1}. ${describeAssetLine(image)}`);
-  });
-  lines.push(`References: ${characterReferences(character)}`);
-  lines.push(
-    "Put these sparkray://a/ references, in this order, in the model's reference image field (`sparkray models get <model>` names it).",
-  );
-  return lines;
 }
 
 export function describeSavedAsset(asset: Asset): string[] {
@@ -396,65 +307,53 @@ export function describeSavedAsset(asset: Asset): string[] {
   ];
 }
 
-function describePlanLimits(plan: AssetPlan): string {
-  if (plan.maxBytes === 0) return "saving closed";
-  return `${formatBytes(plan.maxBytes)}, ${plan.maxCount} items, ${formatBytes(plan.maxFileBytes)} per file`;
+/** `cost` is the reservation until the task is settled, the final charge after. */
+export function describeCost(task: Pick<TaskRecord, "cost" | "settled">): string | undefined {
+  if (task.cost === undefined) return undefined;
+  return task.settled === true
+    ? `charged USD ${task.cost}`
+    : `reserved USD ${task.cost} (not settled)`;
 }
 
-/** The plan, what is stored against it, today's count and what the next plan takes. */
-function describeAssetScope(scope: AssetUsage["scope"]): string {
-  const library = scope.personal
-    ? "personal"
-    : `team workspace ${scope.workspaceId}, acting as ${scope.role}`;
-  return scope.canWrite ? `Library: ${library}` : `Library: ${library} (read and use only)`;
-}
-
-/**
- * The library the key reaches, the plan, what is stored against it, today's count and what the
- * next plan takes. Usage and limits cover the owner's whole allowance, so a team member sees the
- * same pool as the owner; the top-up amounts are absent when the key may not see them.
- */
-export function describeAssetUsage(usage: AssetUsage): string[] {
-  const { tier, limits, scope } = usage;
-  const lines = [
-    describeAssetScope(scope),
-    `Plan: ${tier.name} (${describePlanLimits(tier)})`,
-    `Stored: ${usage.usage.count} of ${limits.maxCount} items, ${formatBytes(usage.usage.bytes)} of ${formatBytes(limits.maxBytes)}`,
-    `Saved today: ${usage.createdToday} of ${usage.dailyCreateLimit} (resets at 00:00 UTC)`,
-  ];
-  if (usage.full) {
-    lines.push(
-      limits.maxBytes === 0
-        ? "Saving is closed on this plan; assets you already saved stay usable."
-        : "Full: nothing new fits until you delete assets or reach the next plan.",
-    );
+/** A task record for people: the facts and its output keys, never a signed URL. */
+export function describeTask(task: TaskRecord): string[] {
+  const lines = [`Task: ${task.taskId}`, `Model: ${task.model}`, `State: ${task.state}`];
+  const cost = describeCost(task);
+  if (cost) lines.push(`Cost: ${cost}`);
+  if (task.createdAt) lines.push(`Created: ${task.createdAt}`);
+  if (task.completedAt) lines.push(`Completed: ${task.completedAt}`);
+  if (task.sourceTaskId) lines.push(`Retry of: ${task.sourceTaskId}`);
+  if (isReviewPending(task)) {
+    lines.push("Being verified: the task exists. Keep this ID and keep polling; do not resubmit.");
   }
-  if (usage.nextTier) {
-    const next = `Next plan: ${usage.nextTier.name} — ${describePlanLimits(usage.nextTier)}`;
-    if (!scope.canTopUp) {
-      lines.push(`${next}. The team owner upgrades the plan.`);
-    } else {
-      const more = usage.topupToNextTierUsd ? ` (USD ${usage.topupToNextTierUsd} more)` : "";
-      lines.push(`${next}, at USD ${usage.nextTier.minTopupUsd} in lifetime top-ups${more}`);
-    }
+  if (task.errorCode || task.errorMessage) {
+    lines.push(`Error: ${[task.errorCode, task.errorMessage].filter(Boolean).join(": ")}`);
   }
+  const files = task.output === undefined ? [] : collectOutputFiles(task.output);
+  for (const file of files) {
+    if (file.key) lines.push(`Output: ${file.key}${file.mime ? ` (${file.mime})` : ""}`);
+  }
+  if (files.some((file) => file.key)) {
+    lines.push(`Download: sparkray download ${task.taskId} --key <key>`);
+  } else if (files.length > 0) {
+    lines.push("Output: present; `--json` shows the raw record.");
+  }
+  lines.push(...describeTaskRetention(task));
   return lines;
 }
 
 function parseJsonObject(raw: string, label: string): Record<string, unknown> {
   if (Buffer.byteLength(raw, "utf8") > MAX_CLI_INPUT_BYTES) {
-    throw new TypeError(`${label} exceeds ${MAX_CLI_INPUT_BYTES} bytes`);
+    throw new CliUsageError(`${label} exceeds ${MAX_CLI_INPUT_BYTES} bytes`);
   }
   let parsed: unknown;
   try {
     parsed = JSON.parse(raw);
   } catch (error) {
-    throw new TypeError(`${label} is not valid JSON`, {
-      cause: error,
-    });
+    throw new CliUsageError(`${label} is not valid JSON`, { cause: error });
   }
   if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new TypeError(`${label} must contain a JSON object`);
+    throw new CliUsageError(`${label} must contain a JSON object`);
   }
   return parsed as Record<string, unknown>;
 }
@@ -472,79 +371,68 @@ function stripUtf8Bom(raw: string): string {
   return raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw;
 }
 
-export async function readInputObject(
-  inputJson: string | undefined,
-  inputFile: string | undefined,
-  io: CliIo,
-): Promise<Record<string, unknown>> {
-  if (inputJson !== undefined && inputFile !== undefined) {
-    throw new TypeError("use either --input-json or --input-file, not both");
+export interface InputFlags {
+  /** A JSON object, `@path` to read one from a file, or `-` for stdin. */
+  input?: string | undefined;
+  inputJson?: string | undefined;
+  inputFile?: string | undefined;
+}
+
+export interface ReadInput {
+  input: Record<string, unknown>;
+  /** Stdin was consumed, so it cannot also answer a confirmation prompt. */
+  fromStdin: boolean;
+}
+
+export async function readInputObject(flags: InputFlags, io: CliIo): Promise<ReadInput> {
+  const given = [flags.input, flags.inputJson, flags.inputFile].filter((v) => v !== undefined);
+  if (given.length > 1) {
+    throw new CliUsageError("use only one of --input, --input-json or --input-file");
   }
-  if (inputJson !== undefined) return parseJsonObject(inputJson, "--input-json");
-  // With neither flag this used to return {} silently, so the caller learned they had sent nothing
-  // from the server's 400, after confirming the charge. Every model in the catalogue has required
-  // fields and an empty object is never right, so refuse before any money moves. Anyone who really
-  // wants to send an empty object can write --input-json '{}' explicitly.
-  if (inputFile === undefined) {
-    throw new TypeError(
-      "model input is required: pass --input-json '<json object>' or --input-file <path> " +
-        "(use --input-file - to read the object from stdin). " +
-        "Read the model input schema first; to send an empty object on purpose, write --input-json '{}'",
+  let inputFile = flags.inputFile;
+  let inputJson = flags.inputJson;
+  if (flags.input !== undefined) {
+    if (flags.input === "-") inputFile = "-";
+    else if (flags.input.startsWith("@")) inputFile = flags.input.slice(1);
+    else inputJson = flags.input;
+  }
+  if (inputJson !== undefined) {
+    return { input: parseJsonObject(inputJson, "--input"), fromStdin: false };
+  }
+  // Every model in the catalogue has required fields and an empty object is never right, so refuse
+  // before any request. Anyone who really wants to send an empty object can write --input '{}'.
+  if (inputFile === undefined || inputFile === "") {
+    throw new CliUsageError(
+      "model input is required: pass --input '<json object>', --input @file.json, or --input - to read stdin. " +
+        "`sparkray models get <model>` shows the input schema; to send an empty object on purpose, write --input '{}'",
     );
   }
-  const raw = inputFile === "-" ? await io.readStdin() : await readFile(inputFile, "utf8");
-  return parseJsonObject(stripUtf8Bom(raw), inputFile === "-" ? "stdin" : "--input-file");
+  const fromStdin = inputFile === "-";
+  let raw: string;
+  try {
+    raw = fromStdin ? await io.readStdin() : await readFile(inputFile, "utf8");
+  } catch (error) {
+    throw new CliUsageError(
+      `cannot read ${inputFile}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  return {
+    input: parseJsonObject(stripUtf8Bom(raw), fromStdin ? "stdin" : inputFile),
+    fromStdin,
+  };
 }
 
 /**
- * Spending money and destroying content pass through the same gate: either an answer at an
- * interactive terminal, or an explicit `--yes`.
- *
- * What they have in common is being irreversible once done - money paid and outputs deleted alike.
- * `kind` changes only an adjective in the refusal message; not one character of the test differs,
- * so there is no way for the destructive path to end up laxer than the paying one.
+ * Destroying content needs an answer at an interactive terminal or an explicit `--yes`. (Spending
+ * money has a stricter gate of its own; see spend.ts.)
  */
-export async function requireConfirmation(
-  message: string,
-  yes: boolean,
-  io: CliIo,
-  kind: "billable" | "destructive" = "billable",
-): Promise<void> {
+export async function requireConfirmation(message: string, yes: boolean, io: CliIo): Promise<void> {
   if (yes) return;
   if (!io.stdinIsTTY) {
-    throw new Error(`${kind} command requires an interactive confirmation or --yes`);
+    throw new CliUsageError("this destructive command needs an interactive confirmation or --yes");
   }
-  if (!(await io.confirm(message))) throw new Error("operation canceled");
-}
-
-const RETENTION_UNIT_SECONDS: Record<string, number> = {
-  s: 1,
-  m: 60,
-  h: 3_600,
-  d: 86_400,
-};
-
-/**
- * `--retention` accepts what people actually write - `30m`, `1h`, `7d` - as well as a plain number
- * of seconds.
- *
- * No ceiling is enforced locally: only the server knows the platform limit, copying it into the CLI
- * as a constant buries a number that will expire, and the contract states plainly that anything
- * over it is clamped server-side with the effective value read back from the response's
- * `retention`. All that is guaranteed here is that the string becomes a valid number of seconds.
- * `0` is valid and means "delete the outputs as soon as the task reaches a terminal state".
- */
-export function parseRetentionSeconds(value: string): number {
-  const normalized = value.trim().toLowerCase();
-  const match = /^(\d+)(s|m|h|d)?$/.exec(normalized);
-  if (!match) {
-    throw new TypeError(
-      "--retention must be a whole number of seconds or a duration such as 30m, 1h, or 7d",
-    );
-  }
-  const seconds = Number(match[1]) * RETENTION_UNIT_SECONDS[match[2] ?? "s"]!;
-  if (!Number.isSafeInteger(seconds)) throw new TypeError("--retention is too large");
-  return seconds;
+  if (!(await io.confirm(message)))
+    throw new CliSpendRefusedError("operation canceled; nothing was changed");
 }
 
 /**
@@ -649,16 +537,18 @@ export function inferUploadContentType(filePath: string): CliUploadContentType {
     const known = Object.keys(UPLOAD_CONTENT_TYPES_BY_EXTENSION)
       .map((extension) => extension.slice(1))
       .join(", ");
-    throw new TypeError(`--content-type is required unless the file extension is one of: ${known}`);
+    throw new CliUsageError(
+      `--content-type is required unless the file extension is one of: ${known}`,
+    );
   }
   return contentType;
 }
 
+/** Any `type/subtype` MIME type: the upload endpoint does not restrict the list. */
 export function parseUploadContentType(value: string): CliUploadContentType {
-  if (!SUPPORTED_UPLOAD_CONTENT_TYPES.includes(value as CliUploadContentType)) {
-    throw new TypeError(
-      `content type must be one of: ${SUPPORTED_UPLOAD_CONTENT_TYPES.join(", ")}`,
-    );
+  const trimmed = value.trim();
+  if (!/^[\w.+-]+\/[\w.+-]+$/.test(trimmed)) {
+    throw new TypeError(`content type must be a MIME type such as image/png (got "${value}")`);
   }
-  return value as CliUploadContentType;
+  return trimmed;
 }

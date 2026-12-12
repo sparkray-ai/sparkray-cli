@@ -1,47 +1,66 @@
 import { CLI_VERSION } from "../generated/package-version.js";
-import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 
 import { Command, CommanderError, InvalidArgumentError } from "commander";
 
 import {
   DEFAULT_SERVICE_BASE_URL,
+  evaluateQuote,
   searchDocumentation,
   SparkRayApiError,
+  SparkRayBudgetExceededError,
   SparkRayClient,
+  SparkRayPermissionError,
+  SparkRayQuoteUnusableError,
+  SparkRaySpendDeclinedError,
+  SparkRayStreamError,
+  SparkRayTaskFailedError,
+  SparkRayWaitTimeoutError,
+  SparkRayWebhookVerificationError,
   verifyWebhook,
   type AssetKind,
   type AssetSort,
   type AssetSource,
   type CreateAssetInput,
-  type SparkRayClientOptions,
+  type CreatedTask,
+  type ListAssetsOptions,
   type ListTasksOptions,
-  type UploadContentType,
+  type QuoteCheck,
+  type SparkRayClientOptions,
+  type TaskRecord,
+  type TaskState,
+  type UsageOptions,
 } from "@sparkray/sdk";
+import { CliSpendRefusedError, CliUsageError, EXIT, exitCodeFor } from "./exit-codes.js";
 import {
   defaultCliIo,
   describeAssetList,
-  describeAssetUsage,
-  describeCharacter,
-  describeCharacterList,
+  describeCost,
   describeFavoriteChange,
   describeNextStep,
   describeSavedAsset,
   describeServiceStatus,
-  describeTaskRetention,
+  describeTask,
+  formatBytes,
   inferUploadContentType,
   isMissingApiKeyError,
   outputValue,
-  parseRetentionSeconds,
   parseUploadContentType,
   readInputObject,
   requireConfirmation,
   type CliIo,
-  type CliUploadContentType,
+  type InputFlags,
 } from "./io.js";
+import {
+  confirmSpend,
+  describeQuote,
+  parseMaxCost,
+  resolveSpendPolicy,
+  type SpendFlags,
+} from "./spend.js";
 
 interface GlobalOptions {
   json?: boolean;
@@ -51,110 +70,77 @@ interface GlobalOptions {
   maxRetries?: number;
 }
 
-interface CreateTaskCommandOptions {
-  inputJson?: string;
-  inputFile?: string;
-  callbackUrl?: string;
-  idempotencyKey?: string;
-  retention?: number;
-  yes?: boolean;
-  wait?: boolean;
+interface WaitFlags {
   pollIntervalMs?: number;
   waitTimeoutMs?: number;
 }
 
-interface PurgeTaskCommandOptions {
-  yes?: boolean;
-}
-
-interface RetryTaskCommandOptions {
+interface PaidCommandOptions extends SpendFlags, WaitFlags {
   idempotencyKey?: string;
-  yes?: boolean;
   wait?: boolean;
-  pollIntervalMs?: number;
-  waitTimeoutMs?: number;
 }
 
-interface ListModelsCommandOptions {
-  modality?: "image" | "video" | "audio" | "text";
-  provider?: string;
-  task?: string;
-  search?: string;
-  includeSchema?: boolean;
-  includeExamples?: boolean;
-}
-
-interface ListAssetsCommandOptions {
-  kind?: AssetKind;
-  source?: AssetSource[];
-  search?: string;
-  favorite?: boolean;
-  folder?: string;
-  character?: string;
-  sort?: AssetSort;
-  cursor?: string;
-  limit?: number;
-  all?: boolean;
-}
-
-interface ListCharactersCommandOptions {
-  asset?: string;
-  cursor?: string;
-  limit?: number;
-  all?: boolean;
+interface RunCommandOptions extends PaidCommandOptions, InputFlags {
+  webhookUrl?: string;
 }
 
 interface SaveAssetCommandOptions {
   task?: string;
-  index?: number;
   key?: string;
   file?: string;
-  url?: string;
   fileId?: string;
   name?: string;
-  contentType?: UploadContentType;
+  contentType?: string;
   idempotencyKey?: string;
 }
 
 const ASSET_KINDS: readonly AssetKind[] = ["image", "video", "audio"];
-const ASSET_SOURCES: readonly AssetSource[] = ["task_output", "upload", "url"];
+const ASSET_SOURCES: readonly AssetSource[] = ["upload", "task_output"];
 const ASSET_SORTS: readonly AssetSort[] = ["recent", "oldest", "name", "size"];
+const TASK_STATES: readonly TaskState[] = [
+  "queued",
+  "running",
+  "succeeded",
+  "failed",
+  "expired",
+  "canceled",
+];
 
 interface CliErrorDetails {
   error: string;
   type: string;
+  exitCode: number;
   status?: number;
-  code?: number;
-  /** The server's machine-readable reason (`data.reason`), passed through unchanged. */
+  code?: number | string;
   reason?: string;
   requestId?: string;
   retryAfterSeconds?: number;
-  /**
-   * The task was accepted on the server; only the waiting step did not finish.
-   *
-   * Without this, any polling error after acceptance made `--wait` print nothing but a network
-   * error: empty stdout, not a character of the taskId, while the task kept running and kept being
-   * billed. All the user could do was re-run the same command - which generates a NEW idempotency
-   * key by default, creating a second task and paying a second time.
-   */
+  /** The task exists on the server; only the local step after acceptance failed. */
   taskId?: string;
   /** The idempotency key that went with that acceptance: only replaying it returns the same task. */
   idempotencyKey?: string;
   /** A recovery command that can be pasted straight back into the terminal. */
   recover?: string;
+  state?: string;
+  errorCode?: string;
+  errorMessage?: string;
+  settled?: boolean;
+  cost?: string;
+  worstCaseUsd?: string;
+  maxCostUsd?: string;
+  partialText?: string;
 }
 
 /**
  * "The task was accepted, but something went wrong while waiting for it to finish."
  *
- * It gets a type of its own so the acceptance details travel all the way to the outermost error
- * serialisation: both the human-readable mode and `--json` need the taskId, rather than having it
- * stop inside some catch block.
+ * Its own type so the acceptance details reach the outermost error serialisation: both the
+ * human-readable mode and `--json` need the taskId, and the exit code comes from the cause.
  */
 class TaskAcceptedButWaitFailedError extends Error {
   constructor(
     readonly taskId: string,
-    readonly idempotencyKey: string,
+    readonly idempotencyKey: string | undefined,
     override readonly cause: unknown,
   ) {
     super(cause instanceof Error ? cause.message : "waiting for the task failed");
@@ -162,44 +148,11 @@ class TaskAcceptedButWaitFailedError extends Error {
   }
 }
 
-/**
- * Waits only after a successful acceptance, and guarantees the taskId does not vanish with an
- * exception.
- *
- * The taskId is written to stderr the moment the task is accepted: a wait can end in a timeout, a
- * dropped connection or a Ctrl-C that never reaches any catch block, and those two lines are the
- * only thread the user is left holding. stderr rather than stdout, because stdout is reserved for
- * the final `--json` result and must not be polluted with progress.
- */
-async function waitAfterAccepted(
-  client: SparkRayClient,
-  accepted: { taskId: string },
-  idempotencyKey: string,
-  options: CreateTaskCommandOptions | RetryTaskCommandOptions,
-  io: CliIo,
-) {
-  io.stderr(
-    `Accepted: ${accepted.taskId}\n` +
-      `If waiting is interrupted: sparkray tasks get ${accepted.taskId}\n`,
-  );
-  try {
-    return await client.waitForTask(accepted.taskId, taskWaitOptions(options));
-  } catch (error) {
-    throw new TaskAcceptedButWaitFailedError(accepted.taskId, idempotencyKey, error);
-  }
-}
-
-/* `tasks purge` and `--retention` delete the same thing, and all three descriptions have to agree.
-   The wording follows the server: the output objects, the result payload, the prompt and the text
-   in input are deleted; the ledger entries, the amount, the model identifier, the state, the
-   timestamps and the request ID are left untouched. */
-const DESTROYED_CONTENT = "generated media, result payload, prompt and other input text";
-const RETAINED_BILLING_RECORDS =
-  "the ledger entry, charged amount, model, state, timestamps and request ID";
-
 export interface CliDependencies {
   io?: CliIo;
   createClient?: (options: SparkRayClientOptions) => SparkRayClient;
+  /** Used by `download` to fetch the signed URL; defaults to the global fetch. */
+  fetch?: typeof fetch;
 }
 
 function integer(value: string): number {
@@ -210,46 +163,29 @@ function integer(value: string): number {
   return parsed;
 }
 
-// commander's option parsers are expected to throw InvalidArgumentError, which is what folds the
-// error into a usage line reading "option '--retention <duration>' argument 'x' is invalid". The
-// parser in io.ts stays pure and throws a TypeError, so it can be unit-tested without commander.
-function retentionDuration(value: string): number {
-  try {
-    return parseRetentionSeconds(value);
-  } catch (error) {
-    throw new InvalidArgumentError(error instanceof Error ? error.message : "invalid duration");
-  }
+function oneOf<T extends string>(allowed: readonly T[]): (value: string) => T {
+  return (value) => {
+    if (!(allowed as readonly string[]).includes(value)) {
+      throw new InvalidArgumentError(`must be one of: ${allowed.join(", ")}`);
+    }
+    return value as T;
+  };
 }
 
-function assetKind(value: string): AssetKind {
-  if (!(ASSET_KINDS as readonly string[]).includes(value)) {
-    throw new InvalidArgumentError(`must be one of: ${ASSET_KINDS.join(", ")}`);
-  }
-  return value as AssetKind;
-}
-
-function assetSort(value: string): AssetSort {
-  if (!(ASSET_SORTS as readonly string[]).includes(value)) {
-    throw new InvalidArgumentError(`must be one of: ${ASSET_SORTS.join(", ")}`);
-  }
-  return value as AssetSort;
-}
-
-function assetSources(value: string): AssetSource[] {
-  const sources = value
+function commaList(value: string): string[] {
+  return value
     .split(",")
     .map((item) => item.trim())
     .filter(Boolean);
-  const unknown = sources.filter((item) => !(ASSET_SOURCES as readonly string[]).includes(item));
-  if (sources.length === 0 || unknown.length > 0) {
-    throw new InvalidArgumentError(
-      `must be a comma-separated list of: ${ASSET_SOURCES.join(", ")}`,
-    );
-  }
-  return sources as AssetSource[];
 }
 
-function uploadContentType(value: string): UploadContentType {
+function taskStates(value: string): TaskState[] {
+  const states = commaList(value);
+  const check = oneOf(TASK_STATES);
+  return states.map(check);
+}
+
+function uploadContentType(value: string): string {
   try {
     return parseUploadContentType(value);
   } catch (error) {
@@ -258,29 +194,25 @@ function uploadContentType(value: string): UploadContentType {
 }
 
 /** Exactly one source per save; naming two would make the request ambiguous. */
-function saveSource(options: SaveAssetCommandOptions): "task" | "file" | "url" | "fileId" {
+function saveSource(options: SaveAssetCommandOptions): "task" | "file" | "fileId" {
   const given = (
     [
       ["task", options.task],
       ["file", options.file],
-      ["url", options.url],
       ["fileId", options.fileId],
     ] as const
   ).filter(([, value]) => value !== undefined);
   if (given.length !== 1) {
-    throw new TypeError(
-      "choose exactly one source: --task <task-id> [--index <n> | --key <key>], --file <path>, --url <url> or --file-id <id>",
+    throw new CliUsageError(
+      "choose exactly one source: --task <task-id> [--key <key>], --file <path> or --file-id <id>",
     );
   }
   const source = given[0]![0];
-  if (source !== "task" && (options.index !== undefined || options.key !== undefined)) {
-    throw new TypeError("--index and --key pick a task output, so they only go with --task");
+  if (source !== "task" && options.key !== undefined) {
+    throw new CliUsageError("--key picks a task output, so it only goes with --task");
   }
   if (source !== "file" && options.contentType !== undefined) {
-    throw new TypeError("--content-type only goes with --file");
-  }
-  if (options.index !== undefined && options.key !== undefined) {
-    throw new TypeError("use either --index or --key, not both");
+    throw new CliUsageError("--content-type only goes with --file");
   }
   return source;
 }
@@ -332,36 +264,53 @@ function isJson(program: Command): boolean {
   return Boolean(program.opts<GlobalOptions>().json);
 }
 
-function taskWaitOptions(options: CreateTaskCommandOptions | RetryTaskCommandOptions): {
+/** Validated before anything is quoted or created, so a typo cannot fail after the spend. */
+function taskWaitOptions(options: WaitFlags): {
   intervalMs?: number;
   timeoutMs?: number;
 } {
+  const { pollIntervalMs, waitTimeoutMs } = options;
+  if (pollIntervalMs !== undefined && (pollIntervalMs < 100 || pollIntervalMs > 60_000)) {
+    throw new CliUsageError("--poll-interval-ms must be between 100 and 60000");
+  }
+  if (waitTimeoutMs !== undefined && (waitTimeoutMs < 1 || waitTimeoutMs > 86_400_000)) {
+    throw new CliUsageError("--wait-timeout-ms must be between 1 and 86400000");
+  }
   return {
-    ...(options.pollIntervalMs === undefined ? {} : { intervalMs: options.pollIntervalMs }),
-    ...(options.waitTimeoutMs === undefined ? {} : { timeoutMs: options.waitTimeoutMs }),
+    ...(pollIntervalMs === undefined ? {} : { intervalMs: pollIntervalMs }),
+    ...(waitTimeoutMs === undefined ? {} : { timeoutMs: waitTimeoutMs }),
+  };
+}
+
+/** The quote check without its bigint fields, which JSON cannot carry. */
+function checkJson(check: QuoteCheck): Record<string, string> {
+  return {
+    amountUsd: check.amountUsd,
+    worstCaseUsd: check.worstCaseUsd,
+    ...(check.maxCostUsd === undefined ? {} : { maxCostUsd: check.maxCostUsd }),
   };
 }
 
 function describeError(error: unknown): CliErrorDetails {
+  const exitCode = exitCodeFor(
+    error instanceof TaskAcceptedButWaitFailedError ? error.cause : error,
+  );
   if (isMissingApiKeyError(error)) {
-    // Keep the SDK's own wording; give the type a name that states the reason, so a script need
-    // not guess at a TypeError.
-    return { error: error.message, type: "MissingApiKeyError" };
+    return { error: error.message, type: "MissingApiKeyError", exitCode };
   }
   if (error instanceof TaskAcceptedButWaitFailedError) {
-    // Describe the underlying error as usual, then add "the task still exists, and here is how to
-    // get it back".
     return {
       ...describeError(error.cause),
       taskId: error.taskId,
-      idempotencyKey: error.idempotencyKey,
-      recover: `sparkray tasks get ${error.taskId}`,
+      ...(error.idempotencyKey === undefined ? {} : { idempotencyKey: error.idempotencyKey }),
+      recover: `sparkray wait ${error.taskId}`,
     };
   }
   if (error instanceof SparkRayApiError) {
     return {
       error: error.message,
       type: error.name,
+      exitCode,
       status: error.status,
       ...(error.code === undefined ? {} : { code: error.code }),
       ...(error.reason === undefined ? {} : { reason: error.reason }),
@@ -371,35 +320,148 @@ function describeError(error: unknown): CliErrorDetails {
         : { retryAfterSeconds: error.retryAfterSeconds }),
     };
   }
-  if (error instanceof Error) return { error: error.message, type: error.name };
-  return { error: "unknown error", type: "Error" };
+  if (error instanceof SparkRayWaitTimeoutError) {
+    return {
+      error: error.message,
+      type: error.name,
+      exitCode,
+      taskId: error.taskId,
+      recover: `sparkray wait ${error.taskId}`,
+    };
+  }
+  if (error instanceof SparkRayTaskFailedError) {
+    return {
+      error: error.message,
+      type: error.name,
+      exitCode,
+      taskId: error.taskId,
+      state: error.state,
+      ...(error.errorCode === undefined ? {} : { errorCode: error.errorCode }),
+      ...(error.errorMessage === undefined ? {} : { errorMessage: error.errorMessage }),
+      ...(error.settled === undefined ? {} : { settled: error.settled }),
+      ...(error.cost === undefined ? {} : { cost: error.cost }),
+    };
+  }
+  if (error instanceof SparkRayQuoteUnusableError) {
+    return {
+      error: error.message,
+      type: error.name,
+      exitCode,
+      reason: error.reason,
+    };
+  }
+  if (error instanceof SparkRayBudgetExceededError) {
+    return {
+      error: error.message,
+      type: error.name,
+      exitCode,
+      worstCaseUsd: error.worstCaseUsd,
+      maxCostUsd: error.maxCostUsd,
+    };
+  }
+  if (error instanceof SparkRayStreamError) {
+    return {
+      error: error.message,
+      type: error.name,
+      exitCode,
+      ...(error.taskId === undefined ? {} : { taskId: error.taskId }),
+      partialText: error.partialText,
+    };
+  }
+  if (error instanceof SparkRayWebhookVerificationError) {
+    return {
+      error: error.message,
+      type: error.name,
+      exitCode,
+      reason: error.reason,
+    };
+  }
+  if (error instanceof CommanderError)
+    return { error: error.message, type: "UsageError", exitCode };
+  if (error instanceof Error) return { error: error.message, type: error.name, exitCode };
+  return { error: "unknown error", type: "Error", exitCode };
 }
 
 export function createCli(dependencies: CliDependencies = {}): Command {
   const io = dependencies.io ?? defaultCliIo();
   const createClient = dependencies.createClient ?? ((options) => new SparkRayClient(options));
+  const fetchImplementation = dependencies.fetch ?? ((input, init) => fetch(input, init));
   const program = new Command();
-  // exitOverride has to be set before any subcommand is created: commander runs
-  // copyInheritedSettings inside .command(), and _exitCallback is copied by value at that moment.
-  // It used to sit at the end of createCli, so no subcommand inherited the override and a branch
-  // such as `tasks create --help` called process.exit(0) outright - which, inside node --test's
-  // child process, takes the unflushed TAP output with it and leaves the whole of cli.test.js
-  // judged a passing, empty file.
+  // exitOverride has to be set before any subcommand is created: commander copies inherited
+  // settings inside .command(), so a later call would leave `run --help` calling process.exit.
   program.exitOverride();
   program
     .name("sparkray")
     .description("Official CLI for the SparkRay public API")
     .version(CLI_VERSION)
-    .option("--json", "emit machine-readable JSON")
+    .option("--json", "emit machine-readable JSON on stdout")
     .option("--api-base-url <url>", "override SPARKRAY_API_BASE_URL")
     .option("--service-base-url <url>", "override SPARKRAY_SERVICE_BASE_URL")
     .option("--timeout-ms <milliseconds>", "per-request timeout", integer)
-    .option("--max-retries <count>", "safe-request retry count (0-5)", integer)
+    .option("--max-retries <count>", "automatic retries for safe requests (0-5)", integer)
     .showSuggestionAfterError()
     .configureOutput({
       writeOut: (text) => io.stdout(text),
       writeErr: (text) => io.stderr(text),
     });
+
+  const client = () => createClient(clientOptions(program));
+  const json = () => isJson(program);
+
+  /** Prints the task identity to stderr the moment it exists, so an interrupted wait can resume. */
+  function announceAccepted(created: CreatedTask): void {
+    io.stderr(
+      `Task: ${created.taskId}\n` +
+        `Idempotency-Key: ${created.idempotencyKey}\n` +
+        (created.pendingVerification
+          ? "Being verified: the task exists. Keep this ID and keep polling; do not resubmit.\n"
+          : "") +
+        `Resume: sparkray wait ${created.taskId}\n`,
+    );
+  }
+
+  async function waitAfterAccepted(
+    sdk: SparkRayClient,
+    created: CreatedTask,
+    wait: { intervalMs?: number; timeoutMs?: number },
+  ): Promise<TaskRecord> {
+    let lastState: string = created.state;
+    try {
+      return await sdk.waitForTask(created.taskId, {
+        ...wait,
+        throwOnFailure: true,
+        onUpdate: (task) => {
+          if (!json() && task.state !== lastState) io.stderr(`State: ${task.state}\n`);
+          lastState = task.state;
+        },
+      });
+    } catch (error) {
+      throw new TaskAcceptedButWaitFailedError(created.taskId, created.idempotencyKey, error);
+    }
+  }
+
+  function printTask(task: TaskRecord): void {
+    if (json()) outputValue(task, true, io);
+    else for (const line of describeTask(task)) io.stdout(`${line}\n`);
+  }
+
+  /**
+   * Quote → check → confirm for a paid call the SDK has no guarded helper for (retry, chat).
+   * Uses the SDK's `evaluateQuote`, so an unusable quote or a worst case above the ceiling throws
+   * the SDK's own errors; a decline throws `SparkRaySpendDeclinedError`.
+   */
+  async function guardSpend(
+    sdk: SparkRayClient,
+    payload: { model: string; input: Record<string, unknown> },
+    policy: ReturnType<typeof resolveSpendPolicy>,
+    action: string,
+  ): Promise<QuoteCheck> {
+    const quote = await sdk.quoteTask(payload);
+    const check = evaluateQuote(quote, { maxCostUsd: policy.maxCostUsd });
+    const approved = await confirmSpend(policy, io, action)({ quote, check });
+    if (approved !== true) throw new SparkRaySpendDeclinedError(quote);
+    return check;
+  }
 
   program
     .command("status")
@@ -409,15 +471,82 @@ export function createCli(dependencies: CliDependencies = {}): Command {
       const startedAt = Date.now();
       const status = await createClient(options).getStatus();
       const elapsedMs = Date.now() - startedAt;
-      // The `--json` form is the probe structure exactly as the server gave it, with no field
-      // added; the human-readable one gives only the conclusion.
-      if (isJson(program)) {
+      if (json()) {
         outputValue(status, true, io);
         return;
       }
       const serviceBaseUrl =
         options.serviceBaseUrl ?? io.env.SPARKRAY_SERVICE_BASE_URL ?? DEFAULT_SERVICE_BASE_URL;
       io.stdout(`${describeServiceStatus(status, serviceBaseUrl, elapsedMs)}\n`);
+    });
+
+  program
+    .command("doctor")
+    .description(
+      "free, read-only check of connectivity, the API key and its read permissions; never spends",
+    )
+    .action(async () => {
+      const sdk = client();
+      const checks: { check: string; ok: boolean; detail: string }[] = [];
+      const record = (check: string, ok: boolean, detail: string) => {
+        checks.push({ check, ok, detail });
+        if (!json()) io.stdout(`${ok ? "ok  " : "FAIL"}  ${check}: ${detail}\n`);
+      };
+      const key = io.env.SPARKRAY_API_KEY ?? clientOptions(program).apiKey;
+      if (!key) {
+        record("api key", false, "SPARKRAY_API_KEY is not set");
+      } else {
+        record(
+          "api key",
+          key.startsWith("sk-sr-"),
+          key.startsWith("sk-sr-") ? "set (sk-sr-…)" : 'set, but it does not start with "sk-sr-"',
+        );
+      }
+      let reachable = false;
+      let authenticated = false;
+      if (key) {
+        try {
+          const ids = await sdk.listModelIds();
+          reachable = true;
+          authenticated = true;
+          record("connectivity", true, `GET /v1/models answered with ${ids.data.length} model IDs`);
+        } catch (error) {
+          const details = describeError(error);
+          reachable = error instanceof SparkRayApiError;
+          record(
+            "connectivity",
+            false,
+            `${details.error}${details.requestId ? ` (request ${details.requestId})` : ""}`,
+          );
+        }
+      }
+      if (authenticated) {
+        const probes: [string, string, () => Promise<unknown>][] = [
+          ["read_balance", "GET /api/v1/chat/credit", () => sdk.getBalance()],
+          ["read_usage", "GET /api/v1/usage", () => sdk.getUsage()],
+          ["read_tasks", "GET /v1/tasks", () => sdk.listTasks({ limit: 1 })],
+        ];
+        for (const [capability, route, probe] of probes) {
+          try {
+            await probe();
+            record(`permission ${capability}`, true, `${route} allowed`);
+          } catch (error) {
+            const missing = error instanceof SparkRayPermissionError;
+            record(
+              `permission ${capability}`,
+              false,
+              missing ? "this key lacks it (403)" : describeError(error).error,
+            );
+          }
+        }
+        if (!json()) {
+          io.stdout(
+            "note  permission run_models is not probed (that would need a paid-capable call); `sparkray quote` checks it for free.\n",
+          );
+        }
+      }
+      if (json()) outputValue({ ok: checks.every((item) => item.ok), checks }, true, io);
+      if (!authenticated) throw new CliDoctorFailure(reachable || !key ? EXIT.AUTH : EXIT.NETWORK);
     });
 
   const docs = program.command("docs").description("discover first-party SparkRay documentation");
@@ -428,20 +557,16 @@ export function createCli(dependencies: CliDependencies = {}): Command {
     .description("search the bundled first-party documentation index")
     .action((query: string, options: { limit: number }) => {
       const results = searchDocumentation(query, options.limit);
-      // `--json` still prints []; in human-readable mode a blank screen cannot be told apart from
-      // the command not having run.
-      if (results.length === 0 && !isJson(program)) {
+      if (results.length === 0 && !json()) {
         io.stdout(
           `No documentation matched "${query}". Try fewer or different words, or run \`sparkray docs search\` without words to browse pages.\n`,
         );
         return;
       }
-      outputValue(results, isJson(program), io);
+      outputValue(results, json(), io);
     });
 
-  const models = program
-    .command("models")
-    .description("inspect the live account-specific model catalog");
+  const models = program.command("models").description("inspect the model catalog (free)");
   models
     .command("list")
     .option("--modality <type>", "image, video, audio, or text")
@@ -450,366 +575,514 @@ export function createCli(dependencies: CliDependencies = {}): Command {
     .option("--search <text>")
     .option("--include-schema", "include each model input schema")
     .option("--include-examples", "include validated examples")
-    .description("list enabled models and account-specific prices")
-    .action(async (options: ListModelsCommandOptions) => {
-      const result = await createClient(clientOptions(program)).listModels(options);
-      outputValue(result, isJson(program), io);
-    });
+    .description("list models with their catalog prices")
+    .action(
+      async (options: {
+        modality?: string;
+        provider?: string;
+        task?: string;
+        search?: string;
+        includeSchema?: boolean;
+        includeExamples?: boolean;
+      }) => {
+        outputValue(await client().listModels(options), json(), io);
+      },
+    );
   models
     .command("get")
     .argument("<model>", "exact model ID; slashes are supported")
-    .description("get one model and its current input schema")
+    .description("get one model with its input schema and pricing detail")
     .action(async (model: string) => {
-      outputValue(await createClient(clientOptions(program)).getModel(model), isJson(program), io);
+      outputValue(await client().getModel(model), json(), io);
+    });
+
+  const inputOptions = (command: Command) =>
+    command
+      .option(
+        "-i, --input <json|@file|->",
+        "model input: a JSON object, @path to a JSON file, or - for stdin",
+      )
+      .option("--input-json <json>", "model input JSON object (same as --input '<json>')")
+      .option("--input-file <path>", "model input JSON file; - for stdin (same as --input @path)");
+
+  const paidOptions = (command: Command) =>
+    command
+      .option(
+        "--max-cost <usd>",
+        "refuse when the quoted worst case is above this USD amount; required without a terminal",
+      )
+      .option("--yes", "with --max-cost, skip the interactive confirmation")
+      .option("--idempotency-key <key>", "replay key for this create; generated when omitted")
+      .option("--no-wait", "return right after the task is created")
+      .option("--poll-interval-ms <milliseconds>", "fixed poll interval (100-60000)", integer)
+      .option(
+        "--wait-timeout-ms <milliseconds>",
+        "local wait limit; the task keeps running after it",
+        integer,
+      );
+
+  inputOptions(
+    program
+      .command("quote")
+      .argument("<model>", "exact model ID")
+      .option("--max-cost <usd>", "also check the worst case against this USD amount")
+      .description(
+        "free, read-only price estimate for this exact input; creates and reserves nothing",
+      ),
+  ).action(async (model: string, options: InputFlags & { maxCost?: string }) => {
+    const maxCostUsd = parseMaxCost(options.maxCost);
+    const { input } = await readInputObject(options, io);
+    const quote = await client().quoteTask({ model, input });
+    const check = evaluateQuote(quote, { maxCostUsd });
+    if (json()) {
+      outputValue({ quote, check: checkJson(check) }, true, io);
+      return;
+    }
+    for (const line of describeQuote(quote, check)) io.stdout(`${line}\n`);
+    if (quote.unit !== undefined && quote.quantity === undefined)
+      io.stdout(`Unit: ${quote.unit}\n`);
+  });
+
+  paidOptions(
+    inputOptions(
+      program
+        .command("run")
+        .argument("<model>", "exact model ID")
+        .option("--webhook-url <url>", "public HTTPS URL notified when the task finishes")
+        .description(
+          "paid: quote, confirm, create a task, and wait for it. Without a terminal, --max-cost is required",
+        ),
+    ),
+  ).action(async (model: string, options: RunCommandOptions) => {
+    const wait = taskWaitOptions(options);
+    const { input, fromStdin } = await readInputObject(options, io);
+    const policy = resolveSpendPolicy(options, io.stdinIsTTY && !fromStdin);
+    const sdk = client();
+    const { task: created, check } = await sdk.createGuardedTask(
+      {
+        model,
+        input,
+        ...(options.webhookUrl === undefined ? {} : { webhookUrl: options.webhookUrl }),
+      },
+      {
+        ...(policy.maxCostUsd === undefined ? {} : { maxCostUsd: policy.maxCostUsd }),
+        confirm: confirmSpend(policy, io, `Create a paid ${model} task`),
+        ...(options.idempotencyKey === undefined ? {} : { idempotencyKey: options.idempotencyKey }),
+      },
+    );
+    announceAccepted(created);
+    if (options.wait === false) {
+      outputValue(json() ? { accepted: created, quote: checkJson(check) } : created, json(), io);
+      return;
+    }
+    printTask(await waitAfterAccepted(sdk, created, wait));
+  });
+
+  program
+    .command("get")
+    .argument("<task-id>")
+    .description("get a task created with this API key (free)")
+    .action(async (taskId: string) => {
+      printTask(await client().getTask(taskId));
+    });
+
+  program
+    .command("wait")
+    .argument("<task-id>")
+    .option("--poll-interval-ms <milliseconds>", "fixed poll interval (100-60000)", integer)
+    .option("--wait-timeout-ms <milliseconds>", "local wait limit", integer)
+    .description("poll until a task finishes; waiting never creates or cancels anything")
+    .action(async (taskId: string, options: WaitFlags) => {
+      const task = await client().waitForTask(taskId, {
+        ...taskWaitOptions(options),
+        throwOnFailure: true,
+      });
+      printTask(task);
+    });
+
+  program
+    .command("list")
+    .option("--limit <count>", "page size (1-100, default 50)", integer)
+    .option("--cursor <cursor>", "next cursor from the previous page")
+    .option("--all", "follow every page")
+    .option("--state <states>", `comma-separated: ${TASK_STATES.join(", ")}`, taskStates)
+    .option("--model <models>", "comma-separated exact model IDs", commaList)
+    .option("--from <time>", "inclusive, RFC 3339 or YYYY-MM-DD (UTC)")
+    .option("--to <time>", "exclusive, RFC 3339 or YYYY-MM-DD (UTC)")
+    .description("list tasks created with this API key, newest first (free)")
+    .action(
+      async (options: {
+        limit?: number;
+        cursor?: string;
+        all?: boolean;
+        state?: TaskState[];
+        model?: string[];
+        from?: string;
+        to?: string;
+      }) => {
+        const filters: ListTasksOptions = {
+          ...(options.limit === undefined ? {} : { limit: options.limit }),
+          ...(options.cursor === undefined ? {} : { cursor: options.cursor }),
+          ...(options.state === undefined ? {} : { state: options.state }),
+          ...(options.model === undefined ? {} : { model: options.model }),
+          ...(options.from === undefined ? {} : { from: options.from }),
+          ...(options.to === undefined ? {} : { to: options.to }),
+        };
+        const sdk = client();
+        let page: {
+          items: TaskRecord[];
+          hasMore?: boolean;
+          nextCursor?: string | undefined;
+        };
+        if (options.all) {
+          const items: TaskRecord[] = [];
+          for await (const task of sdk.listAllTasks(filters)) items.push(task);
+          page = { items };
+        } else {
+          page = await sdk.listTasks(filters);
+        }
+        if (json()) {
+          outputValue(page, true, io);
+          return;
+        }
+        if (page.items.length === 0) io.stdout("No tasks match.\n");
+        for (const task of page.items) {
+          const cost = describeCost(task);
+          io.stdout(
+            `${task.taskId}  ${task.state}  ${task.model}${cost ? `  ${cost}` : ""}${task.createdAt ? `  ${task.createdAt}` : ""}\n`,
+          );
+        }
+        if (page.hasMore && page.nextCursor) {
+          io.stdout(
+            `More: sparkray list --cursor ${page.nextCursor} (same filters), or add --all\n`,
+          );
+        }
+      },
+    );
+
+  paidOptions(
+    program
+      .command("retry")
+      .argument("<task-id>", "a failed or expired task of yours whose request is still retained")
+      .description(
+        "paid: quote the retained request again, confirm, and create a NEW task from it",
+      ),
+  ).action(async (taskId: string, options: PaidCommandOptions) => {
+    const wait = taskWaitOptions(options);
+    const policy = resolveSpendPolicy(options, io.stdinIsTTY);
+    const sdk = client();
+    const source = await sdk.getTask(taskId);
+    if (source.input === undefined) {
+      throw new CliSpendRefusedError(
+        `cannot price a retry of ${taskId}: its input is no longer retained, so there is nothing to quote. Nothing was created.`,
+      );
+    }
+    const check = await guardSpend(
+      sdk,
+      { model: source.model, input: source.input },
+      policy,
+      `Retry ${taskId} as a new paid task`,
+    );
+    const created = await sdk.retryTask(taskId, {
+      expectedCost: check.amountUsd,
+      ...(options.idempotencyKey === undefined ? {} : { idempotencyKey: options.idempotencyKey }),
+    });
+    announceAccepted(created);
+    if (options.wait === false) {
+      outputValue(json() ? { accepted: created, quote: checkJson(check) } : created, json(), io);
+      return;
+    }
+    printTask(await waitAfterAccepted(sdk, created, wait));
+  });
+
+  program
+    .command("purge")
+    .argument("<task-id>", "a finished task of yours")
+    .option("--yes", "confirm without a prompt")
+    .description(
+      "permanently delete a finished task's inputs and outputs; billing records stay. This is not cancel: a running task cannot be stopped",
+    )
+    .action(async (taskId: string, options: { yes?: boolean }) => {
+      await requireConfirmation(
+        `Permanently delete the inputs and outputs of task ${taskId}? This cannot be undone. It does not cancel anything: only a finished task can be purged. Billing records are kept.`,
+        Boolean(options.yes),
+        io,
+      );
+      const result = await client().purgeTask(taskId);
+      outputValue(result, json(), io);
     });
 
   program
     .command("balance")
-    .description("show available, held, and total USD balance")
+    .description("show the available and held USD balance (free)")
     .action(async () => {
-      outputValue(await createClient(clientOptions(program)).getBalance(), isJson(program), io);
+      const balance = await client().getBalance();
+      if (json()) outputValue(balance, true, io);
+      else io.stdout(`Available: USD ${balance.available}\nHeld: USD ${balance.held}\n`);
     });
 
   program
     .command("usage")
-    .description("show settled USD usage for the current API key only")
-    .option("--from <date>", "inclusive UTC date (YYYY-MM-DD)")
-    .option("--to <date>", "exclusive UTC date (YYYY-MM-DD), at most 92 days")
-    .action(async (options: { from?: string; to?: string }) => {
-      outputValue(
-        await createClient(clientOptions(program)).getUsage(options),
-        isJson(program),
-        io,
-      );
+    .description(
+      "show USD usage; dates are UTC and both ends are inclusive (default: last 30 days)",
+    )
+    .option("--from <date>", "first day, YYYY-MM-DD")
+    .option("--to <date>", "last day, YYYY-MM-DD")
+    .option("--model <model>", "one model ID")
+    .option("--state <state>", "one task state")
+    .option("--origin <origin>", "one request origin")
+    .action(async (options: UsageOptions) => {
+      outputValue(await client().getUsage(options), json(), io);
     });
 
-  const tasks = program
-    .command("tasks")
-    .description("list, create, inspect, retry, wait for, and destroy the content of tasks");
-  tasks
-    .command("list")
-    .description(
-      "list metadata for tasks created with the current API key; use get for a selected result",
-    )
-    .option("--from <date>", "inclusive UTC date (YYYY-MM-DD); fix dates across pages")
-    .option("--to <date>", "exclusive UTC date; default seven-day window, at most 92 days")
-    .option("--state <state>", "queued, running, succeeded, failed, canceled, or expired")
-    .option("--model <model>", "exact catalog model ID")
-    .option("--limit <count>", "page size (1-100, default 20)", integer)
-    .option("--cursor <cursor>", "opaque nextCursor from the preceding page")
-    .action(async (options: ListTasksOptions) => {
-      outputValue(
-        await createClient(clientOptions(program)).listTasks(options),
-        isJson(program),
-        io,
-      );
-    });
-  tasks
-    .command("get")
-    .argument("<task-id>")
-    .description(
-      "get a task visible to the current API key, with its content state and retention deadlines",
-    )
-    .action(async (taskId: string) => {
-      const task = await createClient(clientOptions(program)).getTask(taskId);
-      outputValue(task, isJson(program), io);
-      // Not a word is added under `--json`: what a machine reads is the record the server
-      // returned. Only the human-readable form gets an extra line, because `contentState: purged`
-      // does not say who did the deleting.
-      if (!isJson(program)) {
-        for (const line of describeTaskRetention(task)) io.stdout(`${line}\n`);
-      }
-    });
-  tasks
-    .command("wait")
-    .argument("<task-id>")
-    .option("--poll-interval-ms <milliseconds>", "poll interval", integer)
-    .option("--wait-timeout-ms <milliseconds>", "overall wait timeout", integer)
-    .description(
-      "poll until a task reaches a terminal state; waiting does not cancel an accepted task",
-    )
-    .action(async (taskId: string, options: RetryTaskCommandOptions) => {
-      const task = await createClient(clientOptions(program)).waitForTask(
-        taskId,
-        taskWaitOptions(options),
-      );
-      outputValue(task, isJson(program), io);
-    });
-  tasks
-    .command("quote")
-    .requiredOption("--model <model>", "exact live catalog model ID")
-    .option("--input-json <json>", "model input JSON object")
-    .option("--input-file <path>", "model input JSON file; use - for stdin")
-    .option("--callback-url <url>", "terminal webhook URL")
-    .description("quote the exact request without creating a task or reserving funds")
-    .action(async (options: CreateTaskCommandOptions & { model: string }) => {
-      const input = await readInputObject(options.inputJson, options.inputFile, io);
-      const quote = await createClient(clientOptions(program)).quoteTask({
-        model: options.model,
-        input,
-        ...(options.callbackUrl === undefined ? {} : { callBackUrl: options.callbackUrl }),
-      });
-      outputValue(quote, isJson(program), io);
-    });
-  tasks
-    .command("create")
-    .requiredOption("--model <model>", "exact live catalog model ID")
-    .option("--input-json <json>", "model input JSON object")
-    .option("--input-file <path>", "model input JSON file; use - for stdin")
-    .option("--callback-url <url>", "terminal webhook URL")
-    .option("--idempotency-key <key>", "stable logical-operation key; generated when omitted")
+  program
+    .command("upload")
+    .argument("<path>", "local file to upload")
     .option(
-      "--retention <duration>",
-      `keep this task's ${DESTROYED_CONTENT} for at most this long: 30m, 1h, 7d, or plain seconds. Only shortens; 0 removes them once the task finishes. Billing records are always kept`,
-      retentionDuration,
+      "--content-type <type>",
+      "MIME type; inferred from the extension when omitted",
+      uploadContentType,
     )
-    .option("--yes", "confirm the billable action non-interactively")
-    .option("--wait", "wait for a terminal task after creation")
-    .option("--poll-interval-ms <milliseconds>", "poll interval used with --wait", integer)
-    .option("--wait-timeout-ms <milliseconds>", "overall timeout used with --wait", integer)
-    .description("create a billable asynchronous generation task")
-    .action(async (options: CreateTaskCommandOptions & { model: string }) => {
-      const input = await readInputObject(options.inputJson, options.inputFile, io);
-      const idempotencyKey = options.idempotencyKey ?? randomUUID();
-      if (!options.yes && !io.stdinIsTTY) {
-        await requireConfirmation("Create a billable task.", false, io);
-      }
-      const client = createClient(clientOptions(program));
-      const payload = {
-        model: options.model,
-        input,
-        ...(options.callbackUrl === undefined ? {} : { callBackUrl: options.callbackUrl }),
-      };
-      const quote = await client.quoteTask(payload);
-      const retentionMessage =
-        options.retention === undefined
-          ? ""
-          : options.retention === 0
-            ? ` Retention: the ${DESTROYED_CONTENT} are removed once this task reaches a terminal state; billing records are kept.`
-            : ` Retention: the ${DESTROYED_CONTENT} are kept for at most ${options.retention} seconds, or less if your account settings are shorter; billing records are kept.`;
-      const priceMessage = `Estimated charge: USD ${quote.estimatedCost}; maximum charge: USD ${quote.maxCharge}. Quote expires: ${quote.expiresAt}.${retentionMessage}`;
-      io.stderr(`${priceMessage}\nIdempotency-Key: ${idempotencyKey}\n`);
-      await requireConfirmation(
-        `Create a billable task with model ${options.model}? ${priceMessage} Idempotency-Key: ${idempotencyKey}.`,
-        Boolean(options.yes),
-        io,
-      );
-      const created = await client.createTask(
-        { ...payload, quoteId: quote.quoteId, expectedCost: quote.estimatedCost },
-        {
-          idempotencyKey,
-          ...(options.retention === undefined ? {} : { retentionSeconds: options.retention }),
-        },
-      );
-      if (!options.wait) {
-        outputValue({ idempotencyKey, ...created }, isJson(program), io);
-        return;
-      }
-      const task = await waitAfterAccepted(client, created, idempotencyKey, options, io);
-      outputValue({ idempotencyKey, accepted: created, task }, isJson(program), io);
-    });
-  tasks
-    .command("retry")
-    .argument("<task-id>", "failed or expired source task")
-    .option("--idempotency-key <key>", "stable logical-operation key; generated when omitted")
-    .option("--yes", "confirm the billable action non-interactively")
-    .option("--wait", "wait for the new retry task")
-    .option("--poll-interval-ms <milliseconds>", "poll interval used with --wait", integer)
-    .option("--wait-timeout-ms <milliseconds>", "overall timeout used with --wait", integer)
-    .description("create a new billable task from a failed or expired task")
-    .action(async (taskId: string, options: RetryTaskCommandOptions) => {
-      const idempotencyKey = options.idempotencyKey ?? randomUUID();
-      await requireConfirmation(
-        `Retry source task ${taskId}. Current schema, price, balance, and policy will be evaluated again. Idempotency-Key: ${idempotencyKey}.`,
-        Boolean(options.yes),
-        io,
-      );
-      io.stderr(`Idempotency-Key: ${idempotencyKey}\n`);
-      const client = createClient(clientOptions(program));
-      const created = await client.retryTask(taskId, { idempotencyKey });
-      if (!options.wait) {
-        outputValue({ idempotencyKey, ...created }, isJson(program), io);
-        return;
-      }
-      const task = await waitAfterAccepted(client, created, idempotencyKey, options, io);
-      outputValue({ idempotencyKey, accepted: created, task }, isJson(program), io);
-    });
-
-  tasks
-    .command("purge")
-    .argument(
-      "<task-id>",
-      "finished task whose content should be destroyed; a running task cannot be canceled, wait for it to finish",
-    )
-    .option("--yes", "confirm the destructive action non-interactively")
-    .description(
-      `permanently destroy one finished task's ${DESTROYED_CONTENT}; billing records are kept`,
-    )
-    .action(async (taskId: string, options: PurgeTaskCommandOptions) => {
-      await requireConfirmation(
-        `Permanently destroy the stored content of task ${taskId}: ${DESTROYED_CONTENT}. This cannot be undone. Billing records are kept — ${RETAINED_BILLING_RECORDS} stay queryable. Only the content is destroyed.`,
-        Boolean(options.yes),
-        io,
-        "destructive",
-      );
-      const result = await createClient(clientOptions(program)).purgeTask(taskId);
-      outputValue(result, isJson(program), io);
-      if (!isJson(program)) {
+    .description("upload a file and print its sparkray://f/ URI for use in model input (temporary)")
+    .action(async (filePath: string, options: { contentType?: string }) => {
+      const contentType = options.contentType ?? inferUploadContentType(filePath);
+      const uploaded = await client().uploadFile(filePath, { contentType });
+      if (json()) outputValue(uploaded, true, io);
+      else {
         io.stdout(
-          `Content destruction requested: ${DESTROYED_CONTENT}. Stored media objects are removed within about a minute. Billing records were not touched.\n`,
+          `${uploaded.uri}  ${uploaded.contentType}  ${formatBytes(uploaded.bytes)}${uploaded.expiresAt ? `  expires ${uploaded.expiresAt}` : ""}\n`,
         );
       }
     });
 
-  const files = program
-    .command("files")
-    .description("upload inputs and create short-lived output links");
-  files
-    .command("upload")
-    .argument(
-      "<path>",
-      "image (JPEG/PNG/WebP/GIF), video (MP4/WebM), audio (MP3/WAV), or reference document (PDF, Word, Excel, PowerPoint, Keynote, Pages, Numbers, TXT, Markdown)",
-    )
-    .option("--content-type <type>", "override MIME type", parseUploadContentType)
-    .description("upload a local file and print its sparkray:// URI for use in model input")
-    .action(async (filePath: string, options: { contentType?: CliUploadContentType }) => {
-      const contentType = options.contentType ?? inferUploadContentType(filePath);
-      outputValue(
-        await createClient(clientOptions(program)).uploadFile(filePath, { contentType }),
-        isJson(program),
-        io,
-      );
-    });
-  files
-    .command("download-url")
+  program
+    .command("download")
     .argument("<task-id>")
-    .option("--key <key>", "specific task output key; first output when omitted")
-    .description("create a short-lived URL for a task output")
-    .action(async (taskId: string, options: { key?: string }) => {
-      outputValue(
-        await createClient(clientOptions(program)).createDownloadUrl(taskId, options.key),
-        isJson(program),
-        io,
-      );
-    });
+    .option("--key <key>", "output key (from `sparkray get`); the first output when omitted")
+    .option("-o, --output <path>", "file to write; defaults to the output key's file name")
+    .option("--print-url", "print the short-lived signed URL instead of downloading")
+    .description(
+      "download a task output; the signed URL is never printed unless --print-url is given",
+    )
+    .action(
+      async (taskId: string, options: { key?: string; output?: string; printUrl?: boolean }) => {
+        const ticket = await client().createDownloadUrl(taskId, options.key);
+        if (options.printUrl) {
+          if (json()) outputValue(ticket, true, io);
+          else io.stdout(`${ticket.url}\n`);
+          return;
+        }
+        const response = await fetchImplementation(ticket.url);
+        if (!response.ok) {
+          throw new Error(`downloading ${ticket.key} failed with HTTP ${response.status}`);
+        }
+        const bytes = new Uint8Array(await response.arrayBuffer());
+        const path = options.output ?? (basename(ticket.key) || taskId);
+        await writeFile(path, bytes);
+        const result = {
+          taskId,
+          key: ticket.key,
+          path,
+          bytes: bytes.byteLength,
+        };
+        if (json()) outputValue(result, true, io);
+        else io.stdout(`Saved ${ticket.key} to ${path} (${formatBytes(bytes.byteLength)})\n`);
+      },
+    );
+
+  const webhook = program
+    .command("webhook")
+    .alias("webhooks")
+    .description("check SparkRay webhook deliveries");
+  webhook
+    .command("verify")
+    .option("--body-file <path>", "the raw, unmodified request body; - or omitted reads stdin", "-")
+    .requiredOption("--timestamp <seconds>", "X-SparkRay-Timestamp header")
+    .requiredOption("--signature <v1=hex>", "X-SparkRay-Signature header")
+    .option(
+      "--previous-signature <v1=hex>",
+      "X-SparkRay-Previous-Signature header, during a secret rotation",
+    )
+    .option("--delivery-id <id>", "X-SparkRay-Delivery header")
+    .option(
+      "--secret-env <name>",
+      "environment variable holding the signing secret",
+      "SPARKRAY_WEBHOOK_SECRET",
+    )
+    .option("--tolerance-seconds <seconds>", "accepted clock skew", integer, 300)
+    .description(
+      "verify a delivery's signature over the exact raw body; the secret is never a command argument",
+    )
+    .action(
+      async (options: {
+        bodyFile: string;
+        timestamp: string;
+        signature: string;
+        previousSignature?: string;
+        deliveryId?: string;
+        secretEnv: string;
+        toleranceSeconds: number;
+      }) => {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(options.secretEnv)) {
+          throw new CliUsageError("--secret-env must be an environment variable name");
+        }
+        const secret = io.env[options.secretEnv];
+        if (!secret) throw new CliUsageError(`${options.secretEnv} is not set`);
+        const rawBody =
+          options.bodyFile === "-"
+            ? Buffer.from(await io.readStdin(), "utf8")
+            : await readFile(options.bodyFile);
+        const verified = verifyWebhook({
+          rawBody,
+          secret,
+          timestamp: options.timestamp,
+          signature: options.signature,
+          ...(options.previousSignature === undefined
+            ? {}
+            : { previousSignature: options.previousSignature }),
+          ...(options.deliveryId === undefined ? {} : { deliveryId: options.deliveryId }),
+          toleranceSeconds: options.toleranceSeconds,
+        });
+        if (json()) outputValue({ valid: true, ...verified }, true, io);
+        else {
+          io.stdout(
+            `Valid: ${verified.event.event}${verified.taskId ? ` for ${verified.taskId}` : ""}. Re-read the task with \`sparkray get\` for the authoritative record.\n`,
+          );
+        }
+      },
+    );
+
+  paidOptions(
+    program
+      .command("chat")
+      .argument("<model>", "exact text model ID")
+      .option("-m, --message <text>", "the user message; read from stdin when omitted")
+      .option("--system <text>", "an optional system message")
+      .description(
+        "paid: quote, confirm, then stream a text model's reply. Never retried: running it again is a second paid request",
+      ),
+  ).action(async (model: string, options: SpendFlags & { message?: string; system?: string }) => {
+    const fromStdin = options.message === undefined;
+    const message = fromStdin ? (await io.readStdin()).trim() : options.message!;
+    if (!message)
+      throw new CliUsageError("a message is required: pass --message or pipe it on stdin");
+    const policy = resolveSpendPolicy(options, io.stdinIsTTY && !fromStdin);
+    const messages = [
+      ...(options.system === undefined ? [] : [{ role: "system", content: options.system }]),
+      { role: "user", content: message },
+    ];
+    const sdk = client();
+    const input = { messages };
+    await guardSpend(sdk, { model, input }, policy, `Send a paid ${model} chat request`);
+    const stream = await sdk.streamTask({ model, input });
+    if (stream.taskId) io.stderr(`Task: ${stream.taskId}\n`);
+    if (json()) {
+      const text = await stream.collectText();
+      outputValue({ taskId: stream.taskId, text }, true, io);
+      return;
+    }
+    let printed = 0;
+    try {
+      for await (const _chunk of stream) {
+        void _chunk;
+        io.stdout(stream.text.slice(printed));
+        printed = stream.text.length;
+      }
+    } finally {
+      if (printed > 0) io.stdout("\n");
+    }
+  });
 
   const assets = program
     .command("assets")
     .description(
-      "keep files in your private asset library and reference them as sparkray://a/<id> in model input",
+      "keep files in your asset library and reference them as sparkray://a/<id> in model input",
     );
   assets
     .command("list")
-    .option("--kind <kind>", "image, video, or audio", assetKind)
-    .option("--source <sources>", "comma-separated: task_output, upload, url", assetSources)
-    .option("--search <text>", "case-insensitive part of the asset name")
+    .option("--kind <kind>", "image, video, or audio", oneOf(ASSET_KINDS))
+    .option("--source <source>", "upload or task_output", oneOf(ASSET_SOURCES))
+    .option("--search <text>", "case-insensitive part of the name, model or tags")
+    .option("--model <model>", "only assets made by this model")
     .option("--favorite", "only favorites")
     .option("--no-favorite", "only assets that are not favorites")
-    .option(
-      "--folder <collection-id>",
-      "only the assets in this folder (folders are made on the web)",
-    )
-    .option("--character <character-id>", "only the images of this character")
-    .option("--sort <order>", "recent (default), oldest, name, or size", assetSort)
-    .option("--limit <count>", "page size (1-100, default 100)", integer)
-    .option("--cursor <cursor>", "opaque nextCursor from the preceding page, with the same --sort")
-    .option("--all", "follow every page instead of returning one")
-    .description("list saved assets, newest first unless --sort says otherwise")
-    .action(async (options: ListAssetsCommandOptions) => {
-      const filters = {
-        ...(options.kind === undefined ? {} : { kind: options.kind }),
-        ...(options.source === undefined ? {} : { source: options.source }),
-        ...(options.search === undefined ? {} : { q: options.search }),
-        ...(options.favorite === undefined ? {} : { favorite: options.favorite }),
-        ...(options.folder === undefined ? {} : { collectionId: options.folder }),
-        ...(options.character === undefined ? {} : { entityId: options.character }),
-        ...(options.sort === undefined ? {} : { sort: options.sort }),
-        ...(options.limit === undefined ? {} : { limit: options.limit }),
-        ...(options.cursor === undefined ? {} : { cursor: options.cursor }),
-      };
-      const client = createClient(clientOptions(program));
-      if (options.all) {
-        const items = [];
-        for await (const item of client.assets.listAll(filters)) items.push(item);
-        if (isJson(program)) outputValue({ items }, true, io);
-        else for (const line of describeAssetList({ items })) io.stdout(`${line}\n`);
-        return;
-      }
-      const page = await client.assets.list(filters);
-      if (isJson(program)) outputValue(page, true, io);
-      else for (const line of describeAssetList(page)) io.stdout(`${line}\n`);
-    });
+    .option("--sort <order>", "recent (default), oldest, name, or size", oneOf(ASSET_SORTS))
+    .description("list saved assets")
+    .action(
+      async (options: {
+        kind?: AssetKind;
+        source?: AssetSource;
+        search?: string;
+        model?: string;
+        favorite?: boolean;
+        sort?: AssetSort;
+      }) => {
+        const filters: ListAssetsOptions = {
+          ...(options.kind === undefined ? {} : { kind: options.kind }),
+          ...(options.source === undefined ? {} : { source: options.source }),
+          ...(options.search === undefined ? {} : { q: options.search }),
+          ...(options.model === undefined ? {} : { model: options.model }),
+          ...(options.favorite === undefined ? {} : { favorite: options.favorite }),
+          ...(options.sort === undefined ? {} : { sort: options.sort }),
+        };
+        const page = await client().assets.list(filters);
+        if (json()) outputValue(page, true, io);
+        else for (const line of describeAssetList(page)) io.stdout(`${line}\n`);
+      },
+    );
   assets
     .command("get")
     .argument("<asset>", "asset id (ast_...) or its sparkray://a/ reference")
-    .description("get one asset with a private preview link valid for at most 20 minutes")
+    .description("get one asset")
     .action(async (assetId: string) => {
-      outputValue(
-        await createClient(clientOptions(program)).assets.get(assetId),
-        isJson(program),
-        io,
-      );
+      outputValue(await client().assets.get(assetId), json(), io);
     });
   assets
     .command("save")
-    .option("--task <task-id>", "save an output of one of your successful tasks")
-    .option(
-      "--index <n>",
-      "zero-based output position, with --task; first output when omitted",
-      integer,
-    )
-    .option("--key <key>", "output key, with --task, instead of --index")
+    .option("--task <task-id>", "save an output of one of your tasks")
+    .option("--key <key>", "which output, with --task; needed when the task has several")
     .option("--file <path>", "upload a local file and save it")
-    .option("--url <url>", "save a public http or https file")
-    .option("--file-id <id>", "save a committed upload (fil_... or sparkray://f/...)")
-    .option("--name <name>", "up to 80 characters; --file defaults to the file name")
-    .option("--content-type <type>", "override the MIME type, with --file", uploadContentType)
+    .option("--file-id <id>", "save a committed upload (fil_...)")
+    .option("--name <name>", "asset name; --file defaults to the file name")
+    .option("--content-type <type>", "MIME type, with --file", uploadContentType)
     .option("--idempotency-key <key>", "stable key to replay this save; generated when omitted")
     .description("save a file to your asset library and print its sparkray://a/ reference")
     .action(async (options: SaveAssetCommandOptions) => {
       const source = saveSource(options);
-      const client = createClient(clientOptions(program));
+      const sdk = client();
       const name = options.name === undefined ? {} : { name: options.name };
       let saved;
       if (source === "file") {
-        saved = await client.assets.uploadFile(options.file!, {
+        saved = await sdk.assets.uploadFile(options.file!, {
           ...name,
           ...(options.contentType === undefined ? {} : { contentType: options.contentType }),
         });
       } else {
-        let input: CreateAssetInput;
-        if (source === "task") {
-          input = {
-            source: "task_output",
-            taskId: options.task!,
-            ...(options.key === undefined ? { index: options.index ?? 0 } : { key: options.key }),
-            ...name,
-          };
-        } else if (source === "url") {
-          input = { source: "url", url: options.url!, ...name };
-        } else {
-          input = { source: "upload", fileId: options.fileId!, ...name };
-        }
-        saved = await client.assets.create(input, {
+        const input: CreateAssetInput =
+          source === "task"
+            ? {
+                source: "task_output",
+                taskId: options.task!,
+                ...(options.key === undefined ? {} : { key: options.key }),
+                ...name,
+              }
+            : { source: "upload", fileId: options.fileId!, ...name };
+        saved = await sdk.assets.create(input, {
           ...(options.idempotencyKey === undefined
             ? {}
             : { idempotencyKey: options.idempotencyKey }),
         });
       }
-      if (isJson(program)) outputValue(saved, true, io);
+      if (json()) outputValue(saved, true, io);
       else for (const line of describeSavedAsset(saved)) io.stdout(`${line}\n`);
     });
   assets
     .command("rename")
     .argument("<asset>", "asset id (ast_...) or its sparkray://a/ reference")
-    .argument("<name>", "new name, 1-80 characters")
+    .argument("<name>", "new name")
     .description("rename an asset; its sparkray://a/ reference stays the same")
     .action(async (assetId: string, name: string) => {
-      outputValue(
-        await createClient(clientOptions(program)).assets.update(assetId, { name }),
-        isJson(program),
-        io,
-      );
+      outputValue(await client().assets.update(assetId, { name }), json(), io);
     });
   for (const [command, favorite] of [
     ["favorite", true],
@@ -818,138 +1091,36 @@ export function createCli(dependencies: CliDependencies = {}): Command {
     assets
       .command(command)
       .argument("<asset>", "asset id (ast_...) or its sparkray://a/ reference")
-      .description(
-        favorite
-          ? "mark an asset as a favorite; in a team library everyone sees the same favorites"
-          : "remove an asset's favorite mark",
-      )
+      .description(favorite ? "mark an asset as a favorite" : "remove an asset's favorite mark")
       .action(async (assetId: string) => {
-        const updated = await createClient(clientOptions(program)).assets.update(assetId, {
-          favorite,
-        });
-        if (isJson(program)) outputValue(updated, true, io);
+        const updated = await client().assets.update(assetId, { favorite });
+        if (json()) outputValue(updated, true, io);
         else for (const line of describeFavoriteChange(updated)) io.stdout(`${line}\n`);
       });
   }
   assets
     .command("delete")
     .argument("<asset>", "asset id (ast_...) or its sparkray://a/ reference")
-    .option("--yes", "confirm the destructive action non-interactively")
+    .option("--yes", "confirm without a prompt")
     .description("permanently delete an asset; its sparkray://a/ reference stops working")
     .action(async (assetId: string, options: { yes?: boolean }) => {
       await requireConfirmation(
         `Permanently delete asset ${assetId}? Its sparkray://a/ reference stops working in new requests, and this cannot be undone.`,
         Boolean(options.yes),
         io,
-        "destructive",
       );
-      const result = await createClient(clientOptions(program)).assets.delete(assetId);
-      outputValue(result, isJson(program), io);
+      outputValue(await client().assets.delete(assetId), json(), io);
     });
-  assets
-    .command("usage")
-    .description("show your storage plan, what is stored, and today's count of new assets")
-    .action(async () => {
-      const usage = await createClient(clientOptions(program)).assets.usage();
-      if (isJson(program)) outputValue(usage, true, io);
-      else for (const line of describeAssetUsage(usage)) io.stdout(`${line}\n`);
-    });
-
-  const characters = program
-    .command("characters")
-    .description(
-      "read the characters of your asset library: named sets of images to use as references",
-    );
-  characters
-    .command("list")
-    .option(
-      "--asset <asset>",
-      "only the characters that contain this asset (ast_... or sparkray://a/)",
-    )
-    .option("--limit <count>", "page size (1-100, default 50)", integer)
-    .option("--cursor <cursor>", "opaque nextCursor from the preceding page")
-    .option("--all", "follow every page instead of returning one")
-    .description("list characters, newest first, each with its images as sparkray://a/ references")
-    .action(async (options: ListCharactersCommandOptions) => {
-      const filters = {
-        ...(options.asset === undefined ? {} : { assetId: options.asset }),
-        ...(options.limit === undefined ? {} : { limit: options.limit }),
-        ...(options.cursor === undefined ? {} : { cursor: options.cursor }),
-      };
-      const client = createClient(clientOptions(program));
-      if (options.all) {
-        const items = [];
-        for await (const item of client.assets.characters.listAll(filters)) items.push(item);
-        if (isJson(program)) outputValue({ items }, true, io);
-        else for (const line of describeCharacterList({ items })) io.stdout(`${line}\n`);
-        return;
-      }
-      const page = await client.assets.characters.list(filters);
-      if (isJson(program)) outputValue(page, true, io);
-      else for (const line of describeCharacterList(page)) io.stdout(`${line}\n`);
-    });
-  characters
-    .command("get")
-    .argument("<character>", "character id, from `sparkray characters list`")
-    .description("get one character with its images in order, ready to use as references")
-    .action(async (characterId: string) => {
-      const character = await createClient(clientOptions(program)).assets.characters.get(
-        characterId,
-      );
-      if (isJson(program)) outputValue(character, true, io);
-      else for (const line of describeCharacter(character)) io.stdout(`${line}\n`);
-    });
-
-  const webhooks = program
-    .command("webhooks")
-    .description("verify current SparkRay callback signatures");
-  webhooks
-    .command("verify")
-    .requiredOption("--body-file <path>", "raw, unmodified request body")
-    .requiredOption("--timestamp <seconds>", "X-Webhook-Timestamp")
-    .requiredOption("--signature <base64>", "X-Webhook-Signature")
-    .requiredOption("--payload-version <version>", "X-Webhook-Payload-Version (1 or 2)", integer)
-    .option(
-      "--secret-env <name>",
-      "environment variable containing the webhook secret",
-      "SPARKRAY_WEBHOOK_SECRET",
-    )
-    .option("--tolerance-seconds <seconds>", "accepted clock skew", integer, 300)
-    .description("verify exact raw bytes; the secret is never accepted as a command argument")
-    .action(
-      async (options: {
-        bodyFile: string;
-        timestamp: string;
-        signature: string;
-        payloadVersion: number;
-        secretEnv: string;
-        toleranceSeconds: number;
-      }) => {
-        if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(options.secretEnv)) {
-          throw new TypeError("--secret-env must be an environment variable name");
-        }
-        const secret = io.env[options.secretEnv];
-        if (!secret) throw new Error(`${options.secretEnv} is required`);
-        if (options.payloadVersion !== 1 && options.payloadVersion !== 2) {
-          throw new TypeError("--payload-version must be 1 or 2");
-        }
-        const rawBody = await readFile(options.bodyFile);
-        outputValue(
-          verifyWebhook({
-            rawBody,
-            timestamp: options.timestamp,
-            signature: options.signature,
-            payloadVersion: options.payloadVersion,
-            secret,
-            toleranceSeconds: options.toleranceSeconds,
-          }),
-          isJson(program),
-          io,
-        );
-      },
-    );
 
   return program;
+}
+
+/** `doctor` found a problem; its own output already said what. */
+class CliDoctorFailure extends Error {
+  constructor(readonly exitCode: number) {
+    super("doctor found a problem");
+    this.name = "CliDoctorFailure";
+  }
 }
 
 export async function runCli(
@@ -958,60 +1129,48 @@ export async function runCli(
 ): Promise<number> {
   const io = dependencies.io ?? defaultCliIo();
   const program = createCli({ ...dependencies, io });
-  // Remember which command ran, so a hint can depend on it (an asset 403 is not a model 403).
   let activeCommand: Command | undefined;
   program.hook("preAction", (_root, actionCommand) => {
     activeCommand = actionCommand;
   });
   try {
     await program.parseAsync(argv);
-    return 0;
+    return EXIT.OK;
   } catch (error) {
+    if (error instanceof CliDoctorFailure) return error.exitCode;
     if (error instanceof CommanderError) {
-      // commander has already written the usage error to stderr through configureOutput. An
-      // exitCode of 0 is an ordinary exit such as --help or --version; anything else simply carries
-      // the code back rather than repeating the same sentence (under --json the machine-readable
-      // form is still produced).
-      if (error.exitCode === 0) return 0;
+      // commander has already written the usage error to stderr through configureOutput.
+      if (error.exitCode === 0) return EXIT.OK;
       if (isJson(program)) io.stderr(`${JSON.stringify(describeError(error))}\n`);
-      return error.exitCode;
+      return EXIT.USAGE;
     }
     const details = describeError(error);
-    if (isJson(program)) io.stderr(`${JSON.stringify(details)}\n`);
-    else {
-      io.stderr(
-        `Error: ${details.error}${details.requestId ? ` (request ${details.requestId})` : ""}\n`,
-      );
-      /* A wait that failed after acceptance: this final error has to carry the taskId and the
-         recovery command too. The two lines written at acceptance may long since have been scrolled
-         off by polling output, and what people read is usually the last few lines - which is
-         exactly where "re-run it and pay again" happens. */
-      if (details.taskId !== undefined) {
-        io.stderr(
-          `Task ${details.taskId} was accepted and may still be running; only the wait stopped.\n` +
-            `Recover: ${details.recover ?? `sparkray tasks get ${details.taskId}`}\n` +
-            `To replay the same request without creating a second task, reuse --idempotency-key ${details.idempotencyKey ?? "<original key>"}.\n`,
-        );
-      }
-      // The server's message says what happened; the terminal still owes a sentence about what to
-      // do now. Nothing is added under `--json`: that form is read by programs, and prose would only
-      // pollute the parsing. A wrapped wait failure has to be unwrapped first, because the next step
-      // depends on the underlying error (401, 429, 5xx) and the wrapper type is not a SparkRayApiError,
-      // so without unwrapping there is no advice at all.
-      const next = describeNextStep(
-        error instanceof TaskAcceptedButWaitFailedError ? error.cause : error,
-        io.env,
-        {
-          assets: activeCommand?.parent?.name() === "assets",
-          characters: activeCommand?.parent?.name() === "characters",
-          folder:
-            activeCommand?.parent?.name() === "assets" &&
-            activeCommand.name() === "list" &&
-            activeCommand.opts()["folder"] !== undefined,
-        },
-      );
-      if (next) io.stderr(`${next}\n`);
+    if (isJson(program)) {
+      io.stderr(`${JSON.stringify(details)}\n`);
+      return details.exitCode;
     }
-    return 1;
+    io.stderr(
+      `Error: ${details.error}${details.requestId ? ` (request ${details.requestId})` : ""}\n`,
+    );
+    if (error instanceof TaskAcceptedButWaitFailedError) {
+      io.stderr(
+        `Task ${error.taskId} exists and may still be running; only the local wait stopped. Do not run the create again.\n` +
+          `Resume: sparkray wait ${error.taskId}\n` +
+          (error.idempotencyKey
+            ? `To replay the same create without a second task, reuse --idempotency-key ${error.idempotencyKey}.\n`
+            : ""),
+      );
+    }
+    const cause = error instanceof TaskAcceptedButWaitFailedError ? error.cause : error;
+    if (cause instanceof SparkRayTaskFailedError) {
+      for (const line of describeTask(cause.task)) io.stderr(`${line}\n`);
+    }
+    const next = describeNextStep(cause, io.env, {
+      assets: activeCommand?.parent?.name() === "assets",
+    });
+    if (next) io.stderr(`${next}\n`);
+    return details.exitCode;
   }
 }
+
+export { EXIT };
