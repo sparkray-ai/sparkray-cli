@@ -67,7 +67,7 @@ export function describeQuote(quote: TaskQuote, check: QuoteCheck | undefined): 
       ? ` for ${quote.quantity} ${quote.unit}`
       : "";
   lines.push(`Quoted: USD ${amount ?? "(none)"}${per} (estimate; nothing is reserved yet)`);
-  if (check !== undefined && check.worstCaseUsd !== check.amountUsd) {
+  if (check !== undefined) {
     lines.push(`Worst case: USD ${check.worstCaseUsd}`);
   } else if (check === undefined && quote.maxAmountUsd !== undefined) {
     lines.push(`Worst case: USD ${quote.maxAmountUsd}`);
