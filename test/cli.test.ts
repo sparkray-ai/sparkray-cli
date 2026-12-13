@@ -328,6 +328,41 @@ void test("task creation without an input flag fails before the billable confirm
   assert.match(stderr, /--input - to read stdin/);
 });
 
+void test("non-interactive billable commands fail closed without --max-cost, --yes or not", async () => {
+  // In 0.1 an interactive confirmation or --yes was enough. Now --yes alone never approves an
+  // unknown price: without a terminal, every paid command needs --max-cost and refuses before
+  // any request otherwise.
+  let called = false;
+  const mockFetch: typeof fetch = () => {
+    called = true;
+    return Promise.resolve(
+      Response.json({ code: 500, msg: "unexpected", request_id: "req" }, { status: 500 }),
+    );
+  };
+  const commands = [
+    ["run", "provider/model", "--input-json", "{}"],
+    ["retry", "sr_source"],
+    ["chat", "provider/model", "--message", "hello"],
+  ];
+  for (const command of commands) {
+    for (const extra of [[], ["--yes"]]) {
+      const label = [...command, ...extra].join(" ");
+      const captured = captureIo();
+      const code = await runCli(
+        ["node", "sparkray", ...command, ...extra],
+        dependencies(captured.io, mockFetch),
+      );
+
+      assert.equal(code, 5, label);
+      assert.equal(called, false, label);
+      const stderr = captured.stderr.join("");
+      assert.match(stderr, /refusing to spend without a terminal to confirm/, label);
+      assert.match(stderr, /--max-cost/, label);
+      assert.match(stderr, /Nothing was created/, label);
+    }
+  }
+});
+
 void test("--input-file and stdin strip the UTF-8 BOM written by Windows PowerShell", async () => {
   const directory = await mkdtemp(join(tmpdir(), "sparkray-cli-bom-"));
   try {
@@ -837,6 +872,29 @@ void test("the help text and the confirmation for purge name the same deletion s
   assert.ok(help.includes(PURGE_SCOPE), "purge help must name the deletion scope");
   assert.match(help, /billing records stay/);
   assert.match(help, /not cancel/);
+
+  // The confirmation names the same scope; declining it sends nothing.
+  const prompts: string[] = [];
+  const declined = captureIo({
+    stdinIsTTY: true,
+    confirm: (message) => {
+      prompts.push(message);
+      return Promise.resolve(false);
+    },
+  });
+  assert.equal(
+    await runCli(
+      ["node", "sparkray", "purge", "sr_scope"],
+      dependencies(declined.io, () => Promise.reject(new Error("must not be called"))),
+    ),
+    5,
+  );
+  assert.equal(prompts.length, 1);
+  assert.ok(
+    prompts[0]!.includes(PURGE_SCOPE),
+    "the purge confirmation must name the deletion scope",
+  );
+  assert.match(prompts[0]!, /Billing records are kept/);
 });
 
 void test("the removed --retention flag is rejected as an unknown option before any request", async () => {
