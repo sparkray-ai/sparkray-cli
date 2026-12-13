@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 
 import { runCli, type CliDependencies } from "../src/cli/index.js";
@@ -244,6 +247,118 @@ void test("docs search says so when nothing matches, still exits 0, and still pr
     0,
   );
   assert.deepEqual(JSON.parse(json.stdout.join("")), []);
+});
+
+// -- Restored from the 0.1 suite: help and input handling ----------------------------------------
+
+function urlOf(input: Parameters<typeof fetch>[0]): string {
+  return typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+}
+
+/** A usable quote in the job envelope: the real quote fields only (CONTRACT.md §3). */
+function quoteResponse(): Response {
+  return Response.json({
+    code: 200,
+    msg: "success",
+    request_id: "req_quote",
+    data: {
+      serverTime: "2026-12-12T00:00:00Z",
+      model: "provider/model",
+      amountUsd: "0.10",
+      amount: "0.10",
+      currency: "USD",
+      unit: "per_request",
+      quantity: "1",
+      priceType: "estimate",
+    },
+  });
+}
+
+void test("task-create help does not require a content-mode flag", async () => {
+  // `tasks create` became `run`; `quote` takes the same input.
+  for (const command of ["run", "quote"]) {
+    const captured = captureIo();
+    const code = await runCli(["node", "sparkray", command, "--help"], {
+      io: captured.io,
+    });
+
+    assert.equal(code, 0, command);
+    // commander wraps option descriptions to the terminal width, so flatten the whitespace before
+    // asserting - otherwise this measures the layout rather than the wording.
+    const help = captured.stdout.join("").replace(/\s+/g, " ");
+    assert.match(help, /--input/, `${command} help is not the command's help`);
+    assert.equal(help.includes("--mature"), false, command);
+  }
+});
+
+void test("task creation without an input flag fails before the billable confirmation", async () => {
+  const prompts: string[] = [];
+  const captured = captureIo({
+    stdinIsTTY: true,
+    confirm: (message) => {
+      prompts.push(message);
+      return Promise.resolve(true);
+    },
+  });
+  let called = false;
+  const mockFetch: typeof fetch = () => {
+    called = true;
+    return Promise.resolve(
+      Response.json({ code: 500, msg: "unexpected", request_id: "req" }, { status: 500 }),
+    );
+  };
+
+  const code = await runCli(
+    ["node", "sparkray", "run", "provider/model", "--max-cost", "1", "--yes"],
+    dependencies(captured.io, mockFetch),
+  );
+
+  assert.equal(code, 2);
+  assert.equal(called, false);
+  assert.deepEqual(prompts, []);
+  const stderr = captured.stderr.join("");
+  assert.match(stderr, /model input is required/);
+  // Every way to pass the input is named: inline JSON, a file, and stdin.
+  assert.match(stderr, /--input '<json object>'/);
+  assert.match(stderr, /--input @file\.json/);
+  assert.match(stderr, /--input - to read stdin/);
+});
+
+void test("--input-file and stdin strip the UTF-8 BOM written by Windows PowerShell", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "sparkray-cli-bom-"));
+  try {
+    const inputPath = join(directory, "input.json");
+    await writeFile(inputPath, '\uFEFF{"prompt":"hello"}', "utf8");
+    const bodies: string[] = [];
+    const mockFetch: typeof fetch = (input, init) => {
+      assert.match(urlOf(input), /\/api\/v1\/jobs\/quote$/);
+      bodies.push(typeof init?.body === "string" ? init.body : "");
+      return Promise.resolve(quoteResponse());
+    };
+
+    const stdinBom = () => Promise.resolve('\uFEFF{"prompt":"hello"}');
+    const runs: Array<[string[], Partial<CliIo>]> = [
+      [["--input-file", inputPath], {}],
+      [["--input-file", "-"], { readStdin: stdinBom }],
+      [["--input", `@${inputPath}`], {}],
+      [["--input", "-"], { readStdin: stdinBom }],
+    ];
+    for (const [flags, overrides] of runs) {
+      const captured = captureIo(overrides);
+      const code = await runCli(
+        ["node", "sparkray", "--json", "quote", "provider/model", ...flags],
+        dependencies(captured.io, mockFetch),
+      );
+      assert.equal(code, 0, `${flags.join(" ")}: ${captured.stderr.join("")}`);
+    }
+
+    assert.equal(bodies.length, runs.length);
+    for (const body of bodies) {
+      assert.deepEqual((JSON.parse(body) as { input: unknown }).input, { prompt: "hello" });
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 // -- Reference documents and 403 business codes, 2026-10-05 -------------------------------------
