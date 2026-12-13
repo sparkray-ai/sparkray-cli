@@ -5,8 +5,12 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { runCli, type CliDependencies } from "../src/cli/index.js";
-import type { CliIo } from "../src/cli/io.js";
-import { SparkRayClient } from "@sparkray/sdk";
+import {
+  parseUploadContentType,
+  SUPPORTED_UPLOAD_CONTENT_TYPES,
+  type CliIo,
+} from "../src/cli/io.js";
+import { readOpenApiContract, SparkRayClient } from "@sparkray/sdk";
 
 interface CapturedIo {
   io: CliIo;
@@ -1051,6 +1055,196 @@ void test("in human-readable mode, a wait that fails after acceptance carries th
   }
 });
 
-// -- Reference documents and 403 business codes, 2026-10-05 -------------------------------------
+// -- Restored from the 0.1 suite: uploads --------------------------------------------------------
 
 /** A fake upload backend: sign the ticket, accept the PUT, commit - recording what was declared. */
+function uploadBackend(seen: { ticket?: Record<string, unknown>; put?: boolean }): typeof fetch {
+  return (input, init) => {
+    const url = urlOf(input);
+    if (url.endsWith("/api/v1/common/upload-url")) {
+      seen.ticket = JSON.parse(typeof init?.body === "string" ? init.body : "{}") as Record<
+        string,
+        unknown
+      >;
+      return Promise.resolve(
+        Response.json({
+          code: 200,
+          msg: "success",
+          request_id: "req_ticket",
+          data: {
+            fileId: "fil_doc",
+            key: "sparkray://f/fil_doc",
+            uploadUrl: "http://127.0.0.1:4020/upload/fil_doc",
+            method: "PUT",
+            headers: { "Content-Type": String(seen.ticket["contentType"]) },
+            expiresAt: "2026-12-13T00:20:00Z",
+            maxBytes: 90 * 1024 * 1024,
+          },
+        }),
+      );
+    }
+    if (url.endsWith("/upload/fil_doc")) {
+      assert.equal(init?.method, "PUT");
+      seen.put = true;
+      return Promise.resolve(new Response("", { status: 200 }));
+    }
+    if (url.endsWith("/api/v1/files/fil_doc/commit")) {
+      return Promise.resolve(
+        Response.json({
+          code: 200,
+          msg: "success",
+          request_id: "req_commit",
+          data: {
+            fileId: "fil_doc",
+            status: "ready",
+            bytes: 9,
+            contentType: seen.ticket?.["contentType"],
+            sha256: "a".repeat(64),
+            uri: "sparkray://f/fil_doc",
+            expiresAt: "2026-12-14T00:00:00Z",
+          },
+        }),
+      );
+    }
+    return Promise.resolve(Response.json({ code: 500, msg: "unexpected" }, { status: 500 }));
+  };
+}
+
+void test("upload takes reference documents, and the CLI names their type itself", async () => {
+  // The upload endpoint takes PDF, Office, iWork, TXT and Markdown files (for fields such as
+  // reference_file_url) as well as images, video and audio. The CLI infers the type from its own
+  // extension table and passes it explicitly, so it never depends on what the SDK can infer:
+  // `.markdown`, for one, is known to the CLI only.
+  const directory = await mkdtemp(join(tmpdir(), "sparkray-cli-upload-"));
+  try {
+    const cases: Array<[string, string]> = [
+      ["brief.PDF", "application/pdf"],
+      ["deck.pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"],
+      ["notes.md", "text/markdown"],
+      ["notes.markdown", "text/markdown"],
+      ["frame.jpg", "image/jpeg"],
+    ];
+    for (const [name, expected] of cases) {
+      const filePath = join(directory, name);
+      await writeFile(filePath, "%PDF-1.7\n");
+      const captured = captureIo();
+      const seen: { ticket?: Record<string, unknown>; put?: boolean } = {};
+      const code = await runCli(
+        ["node", "sparkray", "--json", "upload", filePath],
+        dependencies(captured.io, uploadBackend(seen)),
+      );
+      assert.equal(code, 0, `${name}: ${captured.stderr.join("")}`);
+      assert.equal(
+        seen.ticket?.["contentType"],
+        expected,
+        `${name} was declared with the wrong type`,
+      );
+      assert.equal(seen.ticket?.["bytes"], 9, `${name}: the declared size is the file's size`);
+      assert.equal(seen.put, true, `${name}: the bytes must genuinely be PUT`);
+      const result = JSON.parse(captured.stdout.join("")) as { uri: string; contentType: string };
+      assert.equal(result.uri, "sparkray://f/fil_doc");
+      assert.equal(result.contentType, expected);
+    }
+
+    // An explicit --content-type is accepted for documents too, and wins over the extension.
+    const explicit = captureIo();
+    const seen: { ticket?: Record<string, unknown> } = {};
+    const filePath = join(directory, "export.bin");
+    await writeFile(filePath, "plain words");
+    assert.equal(
+      await runCli(
+        ["node", "sparkray", "--json", "upload", filePath, "--content-type", "text/plain"],
+        dependencies(explicit.io, uploadBackend(seen)),
+      ),
+      0,
+      explicit.stderr.join(""),
+    );
+    assert.equal(seen.ticket?.["contentType"], "text/plain");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+void test("an unknown extension is refused before any request, and the message lists documents too", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "sparkray-cli-upload-"));
+  try {
+    const filePath = join(directory, "clip.xyz");
+    await writeFile(filePath, "bytes");
+    const captured = captureIo();
+    let requests = 0;
+    const code = await runCli(
+      ["node", "sparkray", "upload", filePath],
+      dependencies(captured.io, () => {
+        requests += 1;
+        return Promise.resolve(Response.json({ code: 500, msg: "unexpected" }, { status: 500 }));
+      }),
+    );
+    assert.equal(code, 2);
+    assert.equal(requests, 0, "no ticket may be requested for a file whose type is unknown");
+    const stderr = captured.stderr.join("");
+    assert.match(stderr, /--content-type is required unless the file extension is one of: /);
+    for (const extension of ["jpg", "mp4", "mp3", "pdf", "docx", "md"]) {
+      assert.match(
+        stderr,
+        new RegExp(`\\b${extension}\\b`),
+        `${extension} is missing from the list`,
+      );
+    }
+
+    // The API contract leaves the upload type unrestricted (whether a model accepts the file is
+    // decided when the task input is validated), so an explicit MIME type outside the extension
+    // table is declared as given rather than refused.
+    const other = captureIo();
+    const seen: { ticket?: Record<string, unknown>; put?: boolean } = {};
+    assert.equal(
+      await runCli(
+        ["node", "sparkray", "--json", "upload", filePath, "--content-type", "application/zip"],
+        dependencies(other.io, uploadBackend(seen)),
+      ),
+      0,
+      other.stderr.join(""),
+    );
+    assert.equal(seen.ticket?.["contentType"], "application/zip");
+    assert.equal(seen.put, true);
+
+    // What is still refused, before any request, is a value that is not a MIME type at all.
+    const invalid = captureIo();
+    assert.equal(
+      await runCli(
+        ["node", "sparkray", "upload", filePath, "--content-type", "zip"],
+        dependencies(invalid.io, () => Promise.reject(new Error("must not be called"))),
+      ),
+      2,
+    );
+    assert.match(invalid.stderr.join(""), /content type must be a MIME type such as image\/png/);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+void test("the CLI accepts every upload type the bundled contract lists", async () => {
+  // The upload list has fallen behind the service twice (audio and video, then documents), each
+  // time looking like "the platform does not take this". The bundled contract arrives with each SDK
+  // release, so this goes red on the first SDK upgrade that names a type the CLI does not know.
+  // Today the contract names the types as examples of an unrestricted field; an enum, should one
+  // return, is checked the same way.
+  const contract = await readOpenApiContract();
+  const field = /UploadURLRequest:[\s\S]*?\n( +)contentType:\n([\s\S]*?)\n\1\S/.exec(contract);
+  assert.ok(field?.[2], "UploadURLRequest.contentType not found in the bundled contract");
+  const listed: string[] = [];
+  for (const [, values] of field[2].matchAll(/(?:enum|examples): \[([^\]]+)\]/g)) {
+    listed.push(...values!.split(",").map((value) => value.trim()));
+  }
+  assert.ok(listed.includes("image/png"), "the parsed list is not the upload one");
+  for (const contentType of listed) {
+    assert.ok(
+      (SUPPORTED_UPLOAD_CONTENT_TYPES as readonly string[]).includes(contentType),
+      `the contract names ${contentType} but the CLI cannot infer it from an extension`,
+    );
+    assert.equal(
+      parseUploadContentType(contentType),
+      contentType,
+      `the contract names ${contentType} but --content-type refuses it`,
+    );
+  }
+});
