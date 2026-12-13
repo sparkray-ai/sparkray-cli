@@ -41,6 +41,10 @@ Requires `@sparkray/sdk` 0.2.0.
 - Old quote fields in prompts and output (quote ID, quote-level estimated cost, maximum charge, quote expiry).
 - `webhooks verify --payload-version` and Base64 signatures (`webhooks` remains as an alias of `webhook`).
 
+### Fixed
+
+- `purge` again confirms in human-readable output that the inputs and outputs were deleted and the billing records are kept, as 0.1.0 did.
+
 ## 0.1.0 - 2026-12-09
 
 - Initial public release of `@sparkray/cli` (`sparkray` binary).

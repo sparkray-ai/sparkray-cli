@@ -810,6 +810,12 @@ export function createCli(dependencies: CliDependencies = {}): Command {
       );
       const result = await client().purgeTask(taskId);
       outputValue(result, json(), io);
+      // The follow-up names the same scope as the confirmation; `--json` gets the record only.
+      if (!json()) {
+        io.stdout(
+          `Purged: the inputs and outputs of task ${taskId} are permanently deleted. Billing records are kept.\n`,
+        );
+      }
     });
 
   program

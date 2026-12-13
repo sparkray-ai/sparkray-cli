@@ -602,6 +602,455 @@ void test("each 403 business code gets its own next step, and none of them is th
   }
 });
 
+// -- Restored from the 0.1 suite: task commands --------------------------------------------------
+
+/** `POST /v1/tasks` accepted: HTTP 202, bare object, top-level taskId (CONTRACT.md §2). */
+function acceptedResponse(taskId: string): Response {
+  return Response.json(
+    {
+      taskId,
+      id: taskId,
+      model: "provider/model",
+      state: "queued",
+      estimatedCost: "0.10",
+      createdAt: "2026-12-12T00:00:00Z",
+    },
+    { status: 202, headers: { "X-SparkRay-Task-Id": taskId } },
+  );
+}
+
+void test("confirmed task creation sends and returns the stable idempotency key", async () => {
+  const captured = captureIo();
+  let requestHeaders = new Headers();
+  let requestBody = "";
+  const mockFetch: typeof fetch = (input, init) => {
+    if (urlOf(input).endsWith("/api/v1/jobs/quote")) return Promise.resolve(quoteResponse());
+    assert.match(urlOf(input), /\/v1\/tasks$/);
+    requestHeaders = new Headers(init?.headers);
+    requestBody = typeof init?.body === "string" ? init.body : "";
+    return Promise.resolve(acceptedResponse("sr_cli"));
+  };
+
+  const code = await runCli(
+    [
+      "node",
+      "sparkray",
+      "--json",
+      "run",
+      "provider/model",
+      "--input-json",
+      '{"prompt":"hello","futureField":true}',
+      "--idempotency-key",
+      "idem_cli",
+      "--max-cost",
+      "1",
+      "--yes",
+      "--no-wait",
+    ],
+    dependencies(captured.io, mockFetch),
+  );
+
+  assert.equal(code, 0, captured.stderr.join(""));
+  assert.equal(requestHeaders.get("authorization"), "Bearer sk_cli_secret");
+  assert.equal(requestHeaders.get("idempotency-key"), "idem_cli");
+  // The quoted amount goes along as expectedCost; there is no quote ID (CONTRACT.md §3).
+  assert.deepEqual(JSON.parse(requestBody), {
+    model: "provider/model",
+    input: { prompt: "hello", futureField: true },
+    expectedCost: "0.10",
+  });
+  const result = JSON.parse(captured.stdout.join("")) as {
+    accepted: { idempotencyKey: string; taskId: string; state: string; estimatedCost: string };
+  };
+  assert.equal(result.accepted.idempotencyKey, "idem_cli");
+  assert.equal(result.accepted.taskId, "sr_cli");
+  assert.equal(result.accepted.state, "queued");
+  assert.equal(result.accepted.estimatedCost, "0.10");
+  assert.match(captured.stderr.join(""), /Idempotency-Key: idem_cli/);
+  assert.equal(captured.stdout.join("").includes("sk_cli_secret"), false);
+  assert.equal(captured.stderr.join("").includes("sk_cli_secret"), false);
+});
+
+void test("tasks list passes filters and the cursor through, requests one page, and neither confirms spending nor fetches detail", async () => {
+  const captured = captureIo({
+    confirm: () => {
+      throw new Error("a read-only listing must not confirm spending");
+    },
+  });
+  const urls: string[] = [];
+  const record = {
+    taskId: "sr_1",
+    model: "example/model/edit",
+    state: "succeeded",
+    cost: "0.000000001",
+    settled: true,
+    createdAt: "2026-09-02T00:00:00Z",
+    contentState: "present",
+  };
+  const code = await runCli(
+    [
+      "node",
+      "sparkray",
+      "--json",
+      "list",
+      "--from",
+      "2026-09-01",
+      "--to",
+      "2026-09-07",
+      "--state",
+      "succeeded",
+      "--model",
+      "example/model/edit",
+      "--limit",
+      "50",
+      "--cursor",
+      "opaque+/=",
+    ],
+    dependencies(captured.io, (input, init) => {
+      urls.push(urlOf(input));
+      assert.equal(init?.method, "GET");
+      return Promise.resolve(
+        Response.json({ object: "list", data: [record], has_more: true, next_cursor: "next+/=" }),
+      );
+    }),
+  );
+  assert.equal(code, 0, captured.stderr.join(""));
+  assert.equal(urls.length, 1);
+  const url = new URL(urls[0]!);
+  assert.equal(url.pathname, "/v1/tasks");
+  assert.deepEqual(Object.fromEntries(url.searchParams), {
+    from: "2026-09-01",
+    to: "2026-09-07",
+    state: "succeeded",
+    model: "example/model/edit",
+    limit: "50",
+    cursor: "opaque+/=",
+  });
+  assert.deepEqual(JSON.parse(captured.stdout.join("")), {
+    items: [record],
+    hasMore: true,
+    nextCursor: "next+/=",
+  });
+});
+
+void test("an unconfirmed purge sends no request at all", async () => {
+  const captured = captureIo();
+  let called = false;
+  const mockFetch: typeof fetch = () => {
+    called = true;
+    return Promise.resolve(Response.json({}, { status: 200 }));
+  };
+
+  // A non-interactive terminal with no --yes: refuse outright.
+  const closed = await runCli(
+    ["node", "sparkray", "purge", "sr_purge"],
+    dependencies(captured.io, mockFetch),
+  );
+  assert.equal(closed, 2);
+  assert.equal(called, false);
+  assert.match(
+    captured.stderr.join(""),
+    /destructive command needs an interactive confirmation or --yes/,
+  );
+
+  // An interactive terminal where the user answers no: again, no request goes out.
+  const declined = captureIo({ stdinIsTTY: true, confirm: () => Promise.resolve(false) });
+  const declinedCode = await runCli(
+    ["node", "sparkray", "purge", "sr_purge"],
+    dependencies(declined.io, mockFetch),
+  );
+  assert.equal(declinedCode, 5);
+  assert.equal(called, false);
+  assert.match(declined.stderr.join(""), /operation canceled; nothing was changed/);
+});
+
+/** What purge destroys and what it keeps, in the contract's words (CONTRACT.md §2). */
+const PURGE_SCOPE = "inputs and outputs";
+
+void test("a confirmed purge states plainly that the billing records are kept", async () => {
+  const prompts: string[] = [];
+  const captured = captureIo({
+    stdinIsTTY: true,
+    confirm: (message) => {
+      prompts.push(message);
+      return Promise.resolve(true);
+    },
+  });
+  const calls: string[] = [];
+  const mockFetch: typeof fetch = (input, init) => {
+    calls.push(`${init?.method ?? "GET"} ${new URL(urlOf(input)).pathname}`);
+    return Promise.resolve(
+      Response.json({
+        taskId: "sr_purge",
+        contentState: "purged",
+        contentRemovedBy: "user",
+        purgedAt: "2026-12-12T10:00:00Z",
+        billingRetained: true,
+        mediaDeletionPending: false,
+      }),
+    );
+  };
+
+  const code = await runCli(
+    ["node", "sparkray", "purge", "sr_purge"],
+    dependencies(captured.io, mockFetch),
+  );
+
+  assert.equal(code, 0, captured.stderr.join(""));
+  assert.deepEqual(calls, ["DELETE /v1/tasks/sr_purge/content"]);
+  const prompt = prompts.join(" ");
+  assert.match(prompt, /cannot be undone/i);
+  // "what is destroyed is content, not the record of spending" has to appear before the user says
+  // yes, not as an explanation afterwards.
+  assert.match(prompt, /Billing records are kept/);
+  assert.ok(prompt.includes(PURGE_SCOPE), prompt);
+  const stdout = captured.stdout.join("");
+  assert.match(stdout, /contentState: purged/);
+  // The confirmation and the follow-up message describe the same thing.
+  assert.ok(stdout.includes(`${PURGE_SCOPE} of task sr_purge`), stdout);
+  assert.match(stdout, /Billing records are kept/);
+
+  // Under --json stdout stays the server's record, with no prose added.
+  const json = captureIo();
+  assert.equal(
+    await runCli(
+      ["node", "sparkray", "--json", "purge", "sr_purge", "--yes"],
+      dependencies(json.io, mockFetch),
+    ),
+    0,
+  );
+  assert.equal(
+    (JSON.parse(json.stdout.join("")) as { billingRetained: boolean }).billingRetained,
+    true,
+  );
+});
+
+void test("the help text and the confirmation for purge name the same deletion scope", async () => {
+  const captured = captureIo();
+  assert.equal(await runCli(["node", "sparkray", "purge", "--help"], { io: captured.io }), 0);
+  // commander wraps to the terminal width, so flatten the whitespace before comparing.
+  const help = captured.stdout.join("").replace(/\s+/g, " ");
+  assert.ok(help.includes(PURGE_SCOPE), "purge help must name the deletion scope");
+  assert.match(help, /billing records stay/);
+  assert.match(help, /not cancel/);
+});
+
+void test("the removed --retention flag is rejected as an unknown option before any request", async () => {
+  // CONTRACT.md §2: the create request has model, input, expectedCost, webhookUrl and
+  // idempotencyKey; retention is set by the platform. Anything not listed is not public API.
+  const help = captureIo();
+  assert.equal(await runCli(["node", "sparkray", "run", "--help"], { io: help.io }), 0);
+  assert.equal(help.stdout.join("").includes("--retention"), false);
+
+  let requests = 0;
+  const captured = captureIo();
+  const code = await runCli(
+    [
+      "node",
+      "sparkray",
+      "run",
+      "provider/model",
+      "--input",
+      "{}",
+      "--retention",
+      "1h",
+      "--max-cost",
+      "1",
+      "--yes",
+    ],
+    dependencies(captured.io, () => {
+      requests += 1;
+      return Promise.resolve(quoteResponse());
+    }),
+  );
+  assert.equal(code, 2);
+  assert.equal(requests, 0);
+  assert.match(captured.stderr.join(""), /unknown option '--retention'/);
+});
+
+void test('tasks get says "it expired" and "you deleted it" differently', async () => {
+  /* `purgedAt` and `contentRemovedBy` are top-level on TaskRecord while `retention` holds the policy
+     alone. Passing them separately is what preserves "the purge time is still reportable when there
+     is no retention block". */
+  const record = (
+    contentState: string,
+    top: Record<string, string>,
+    retention?: Record<string, string>,
+  ) => ({
+    taskId: "sr_state",
+    model: "provider/model",
+    state: "succeeded",
+    cost: "0.10",
+    settled: true,
+    createdAt: "2026-09-13T00:00:00Z",
+    contentState,
+    ...top,
+    ...(retention ? { retention } : {}),
+  });
+
+  const purged = captureIo();
+  assert.equal(
+    await runCli(
+      ["node", "sparkray", "get", "sr_state"],
+      dependencies(purged.io, () =>
+        Promise.resolve(
+          Response.json(
+            record("purged", { purgedAt: "2026-09-13T10:00:00Z", contentRemovedBy: "user" }),
+          ),
+        ),
+      ),
+    ),
+    0,
+  );
+  const purgedOut = purged.stdout.join("");
+  assert.match(purgedOut, /Destroyed — you removed the outputs on 2026-09-13T10:00:00Z/);
+  assert.equal(purgedOut.includes("Expired"), false);
+
+  const expired = captureIo();
+  assert.equal(
+    await runCli(
+      ["node", "sparkray", "get", "sr_state"],
+      dependencies(expired.io, () =>
+        Promise.resolve(
+          Response.json(
+            record("expired", {}, { outputsExpireAt: "2026-09-12T10:00:00Z", source: "platform" }),
+          ),
+        ),
+      ),
+    ),
+    0,
+  );
+  const expiredOut = expired.stdout.join("");
+  assert.match(expiredOut, /Expired — outputs were removed on 2026-09-12T10:00:00Z/);
+  assert.match(expiredOut, /Retention set by: platform/);
+  assert.equal(expiredOut.includes("you removed"), false);
+});
+
+void test("when --wait fails after acceptance, the taskId and a recovery command are still handed over", async () => {
+  const captured = captureIo();
+  // Quote, then a successful task creation, then polling that cannot connect. This is the most
+  // dangerous stretch: the task is already running on the server and already being billed, while the
+  // user holds nothing. Re-running the same command without the key creates a second task and pays
+  // a second time.
+  const mockFetch: typeof fetch = (input, init) => {
+    const url = urlOf(input);
+    if (url.endsWith("/api/v1/jobs/quote")) return Promise.resolve(quoteResponse());
+    if (url.endsWith("/v1/tasks") && init?.method === "POST") {
+      return Promise.resolve(acceptedResponse("sr_accepted_but_lost"));
+    }
+    return Promise.reject(new TypeError("network request failed"));
+  };
+
+  const code = await runCli(
+    [
+      "node",
+      "sparkray",
+      "--json",
+      "run",
+      "provider/model",
+      "--input",
+      '{"prompt":"hello"}',
+      "--idempotency-key",
+      "idem_lost",
+      "--max-cost",
+      "1",
+      "--yes",
+      "--poll-interval-ms",
+      "100",
+      "--wait-timeout-ms",
+      "50",
+    ],
+    dependencies(captured.io, mockFetch),
+  );
+
+  // Transient poll errors are retried inside the wait; the wait then ends as a timeout
+  // (CONTRACT.md §4), and the task keeps running.
+  assert.equal(code, 9, captured.stderr.join(""));
+  const stderr = captured.stderr.join("");
+  // Written out the moment the task is accepted: a wait can be interrupted by Ctrl-C and never
+  // reach any catch block.
+  assert.match(stderr, /Task: sr_accepted_but_lost/);
+  assert.match(stderr, /Resume: sparkray wait sr_accepted_but_lost/);
+
+  // Under --json the final error object has to carry it too, or a script has no way to recover.
+  const lines = stderr.trim().split("\n");
+  const failure = JSON.parse(lines.at(-1) ?? "{}") as Record<string, unknown>;
+  assert.equal(failure.taskId, "sr_accepted_but_lost");
+  assert.equal(failure.idempotencyKey, "idem_lost");
+  assert.equal(failure.recover, "sparkray wait sr_accepted_but_lost");
+  assert.equal(stderr.includes("sk_cli_secret"), false);
+});
+
+void test("in human-readable mode, a wait that fails after acceptance carries the taskId and recovery command on the final error, with Next derived from the underlying error", async () => {
+  // Two ways the wait can stop after acceptance: polling keeps answering 503, which is retried
+  // inside the wait until it times out (CONTRACT.md §4); or polling is refused outright because
+  // the key may create tasks but lacks read_tasks, which is never retried.
+  const poll: Array<[string, () => Response, number, RegExp]> = [
+    [
+      "503",
+      () =>
+        Response.json(
+          { error: { message: "unavailable", type: "api_error", code: "unavailable", param: null } },
+          { status: 503 },
+        ),
+      9,
+      /Next: the task keeps running and is billed normally\. Resume with `sparkray wait sr_human_wait`/,
+    ],
+    [
+      "403",
+      () =>
+        unifiedError(403, "permission_error", "forbidden", "forbidden", "req_poll"),
+      3,
+      /Next: give this key the permission named above/,
+    ],
+  ];
+  for (const [label, pollResponse, exitCode, next] of poll) {
+    const captured = captureIo();
+    const mockFetch: typeof fetch = (input, init) => {
+      const url = urlOf(input);
+      if (url.endsWith("/api/v1/jobs/quote")) return Promise.resolve(quoteResponse());
+      if (url.endsWith("/v1/tasks") && init?.method === "POST") {
+        return Promise.resolve(acceptedResponse("sr_human_wait"));
+      }
+      return Promise.resolve(pollResponse());
+    };
+
+    const code = await runCli(
+      [
+        "node",
+        "sparkray",
+        "run",
+        "provider/model",
+        "--input",
+        '{"prompt":"hello"}',
+        "--idempotency-key",
+        "idem_human",
+        "--max-cost",
+        "1",
+        "--yes",
+        "--poll-interval-ms",
+        "100",
+        "--wait-timeout-ms",
+        "300",
+      ],
+      dependencies(captured.io, mockFetch),
+    );
+
+    assert.equal(code, exitCode, `${label}: ${captured.stderr.join("")}`);
+    const stderr = captured.stderr.join("");
+    const errorAt = stderr.indexOf("Error: ");
+    assert.ok(errorAt >= 0, stderr);
+    // Beyond the lines written at acceptance, it is repeated after the error: those are the lines
+    // people actually read last.
+    const tail = stderr.slice(errorAt);
+    assert.match(tail, /Task sr_human_wait exists and may still be running/, label);
+    assert.match(tail, /Resume: sparkray wait sr_human_wait/, label);
+    assert.match(tail, /--idempotency-key idem_human/, label);
+    assert.match(tail, next, `${label}: ${tail}`);
+    assert.equal(stderr.includes("sk_cli_secret"), false);
+  }
+});
+
 // -- Reference documents and 403 business codes, 2026-10-05 -------------------------------------
 
 /** A fake upload backend: sign the ticket, accept the PUT, commit - recording what was declared. */
