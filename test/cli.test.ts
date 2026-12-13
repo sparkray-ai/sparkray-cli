@@ -361,6 +361,247 @@ void test("--input-file and stdin strip the UTF-8 BOM written by Windows PowerSh
   }
 });
 
+// -- Restored from the 0.1 suite: errors and next-step advice ------------------------------------
+
+/** A `/v1/*` error body (CONTRACT.md §1a); the request ID travels in the header. */
+function unifiedError(
+  status: number,
+  type: string,
+  code: string,
+  message: string,
+  requestId: string,
+): Response {
+  return Response.json(
+    { error: { message, type, code, param: null } },
+    { status, headers: { "X-SparkRay-Request-Id": requestId } },
+  );
+}
+
+void test("JSON command errors include the request ID and never echo the API key", async () => {
+  // Both dialects: `get` reads the unified route, `models get` the job envelope.
+  const cases: Array<[string[], Response]> = [
+    [
+      ["get", "sr_missing"],
+      unifiedError(404, "invalid_request_error", "not_found", "not found", "req_missing"),
+    ],
+    [
+      ["models", "get", "provider/missing"],
+      Response.json({ code: 404, msg: "not found", request_id: "req_missing" }, { status: 404 }),
+    ],
+  ];
+  for (const [args, response] of cases) {
+    const captured = captureIo();
+    const code = await runCli(
+      ["node", "sparkray", "--json", ...args],
+      dependencies(captured.io, () => Promise.resolve(response)),
+    );
+
+    assert.equal(code, 7, args.join(" "));
+    const result = JSON.parse(captured.stderr.join("")) as Record<string, unknown>;
+    assert.equal(result.requestId, "req_missing", args.join(" "));
+    assert.equal(result.status, 404, args.join(" "));
+    assert.equal(captured.stderr.join("").includes("sk_cli_secret"), false);
+    assert.equal(captured.stdout.join("").includes("sk_cli_secret"), false);
+  }
+});
+
+void test("a 401 adds a next step in the terminal after the server's message", async () => {
+  const captured = captureIo({ env: { SPARKRAY_API_KEY: "sk-live-not-ours-0000" } });
+  const mockFetch: typeof fetch = () =>
+    Promise.resolve(
+      Response.json(
+        { code: 401, msg: "Credentials are invalid or expired", request_id: "req_401" },
+        { status: 401 },
+      ),
+    );
+
+  const code = await runCli(
+    ["node", "sparkray", "models", "list"],
+    dependencies(captured.io, mockFetch),
+  );
+
+  assert.equal(code, 3);
+  const stderr = captured.stderr.join("");
+  assert.match(stderr, /Error: Credentials are invalid or expired \(request req_401\)/);
+  assert.match(stderr, /Next: SPARKRAY_API_KEY starts with "sk-liv", not "sk-sr-"/);
+  assert.match(stderr, /console\/keys/);
+  // Only the first 6 characters are echoed; the key itself never reaches a terminal or a CI log.
+  assert.equal(stderr.includes("sk-live-not-ours-0000"), false);
+});
+
+void test("with no key set, a 401 says plainly that the key is not exported", async () => {
+  const captured = captureIo();
+  const mockFetch: typeof fetch = () =>
+    Promise.resolve(
+      Response.json(
+        { code: 401, msg: "Credentials are invalid or expired", request_id: "req_401" },
+        { status: 401 },
+      ),
+    );
+
+  const code = await runCli(
+    ["node", "sparkray", "models", "list"],
+    dependencies(captured.io, mockFetch),
+  );
+
+  assert.equal(code, 3);
+  assert.match(captured.stderr.join(""), /Next: SPARKRAY_API_KEY is not set in this shell\./);
+});
+
+void test("a 429 lifts Retry-After into the next-step advice", async () => {
+  const captured = captureIo();
+  const mockFetch: typeof fetch = () =>
+    Promise.resolve(
+      Response.json(
+        { code: 429, msg: "Too many requests", request_id: "req_429" },
+        { status: 429, headers: { "Retry-After": "7" } },
+      ),
+    );
+
+  const code = await runCli(
+    ["node", "sparkray", "models", "list"],
+    dependencies(captured.io, mockFetch),
+  );
+
+  assert.equal(code, 8);
+  const stderr = captured.stderr.join("");
+  assert.match(stderr, /Next: back off and retry in 7s \(Retry-After\)\./);
+  assert.match(stderr, /per account/);
+});
+
+void test("error output under --json carries no prose advice", async () => {
+  const captured = captureIo();
+  const mockFetch: typeof fetch = () =>
+    Promise.resolve(
+      Response.json(
+        { code: 401, msg: "Credentials are invalid or expired", request_id: "req_401" },
+        { status: 401 },
+      ),
+    );
+
+  const code = await runCli(
+    ["node", "sparkray", "--json", "models", "list"],
+    dependencies(captured.io, mockFetch),
+  );
+
+  assert.equal(code, 3);
+  const stderr = captured.stderr.join("");
+  assert.equal(stderr.includes("Next:"), false);
+  const details = JSON.parse(stderr) as { status: number; requestId: string };
+  assert.equal(details.status, 401);
+  assert.equal(details.requestId, "req_401");
+});
+
+void test("with SPARKRAY_API_KEY unset: no request goes out, the human form gets a Next line, and --json gets a type that states the reason", async () => {
+  let called = false;
+  const noKey = (io: CliIo): CliDependencies => ({
+    io,
+    createClient: (options) =>
+      new SparkRayClient({
+        ...options,
+        // An empty string is treated like unset: the SDK trims it and never consults the host
+        // environment.
+        apiKey: "",
+        apiBaseUrl: "http://127.0.0.1:4020/api/v1",
+        fetch: () => {
+          called = true;
+          return Promise.resolve(Response.json({ code: 500, msg: "unexpected" }));
+        },
+        maxRetries: 0,
+      }),
+  });
+
+  const human = captureIo();
+  assert.equal(await runCli(["node", "sparkray", "models", "list"], noKey(human.io)), 3);
+  const stderr = human.stderr.join("");
+  assert.match(stderr, /Error: SPARKRAY_API_KEY is required/);
+  assert.match(stderr, /Next: SPARKRAY_API_KEY is not set in this shell/);
+  assert.match(stderr, /export SPARKRAY_API_KEY=/);
+  assert.match(stderr, /console\/keys/);
+
+  const json = captureIo();
+  assert.equal(await runCli(["node", "sparkray", "--json", "balance"], noKey(json.io)), 3);
+  const details = JSON.parse(json.stderr.join("")) as { type: string; error: string };
+  assert.equal(details.type, "MissingApiKeyError");
+  assert.match(details.error, /SPARKRAY_API_KEY/);
+  assert.equal(json.stderr.join("").includes("Next:"), false);
+
+  assert.equal(called, false);
+});
+
+void test("each 403 business code gets its own next step, and none of them is the allowlist one by mistake", async () => {
+  // The contract's 403 codes are 403, 40301 and 40302 on the job surface (CONTRACT.md §1b) and
+  // `permission_error` / `forbidden` on `/v1/*` (§1a); a refusal without either shape came from
+  // something in between.
+  const forbidden = (body: unknown, contentType = "application/json"): typeof fetch => {
+    return () =>
+      Promise.resolve(
+        new Response(typeof body === "string" ? body : JSON.stringify(body), {
+          status: 403,
+          headers: { "Content-Type": contentType },
+        }),
+      );
+  };
+  // The exit code is 3 for SparkRay's own refusals; a refusal that did not come from SparkRay is an
+  // unexpected reply (1), per the README's exit-code table.
+  const cases: Array<[string, string[], typeof fetch, RegExp, boolean, number]> = [
+    [
+      "40301",
+      ["models", "list"],
+      forbidden({ code: 40301, msg: "Model not allowed", request_id: "req_3" }),
+      /Next: this key may not call this model/,
+      true,
+      3,
+    ],
+    [
+      "40302",
+      ["models", "list"],
+      forbidden({ code: 40302, msg: "IP not allowed", request_id: "req_4" }),
+      /Next: this network address is not on the key's IP allowlist/,
+      true,
+      3,
+    ],
+    [
+      "403",
+      ["models", "list"],
+      forbidden({ code: 403, msg: "Forbidden", request_id: "req_5" }),
+      /Next: this key is not allowed to do that/,
+      true,
+      3,
+    ],
+    [
+      "missing capability",
+      ["get", "sr_x"],
+      forbidden({
+        error: { message: "forbidden", type: "permission_error", code: "forbidden", param: null },
+      }),
+      /Next: give this key the permission named above/,
+      false,
+      3,
+    ],
+    [
+      "gateway",
+      ["models", "list"],
+      forbidden("<html><body>Access denied by corporate proxy</body></html>", "text/html"),
+      /Next: this refusal did not come from SparkRay/,
+      false,
+      1,
+    ],
+  ];
+  for (const [label, args, mockFetch, expected, mayNameAllowlist, exitCode] of cases) {
+    const captured = captureIo({ env: { SPARKRAY_API_KEY: "sk-sr-test_0000" } });
+    const code = await runCli(["node", "sparkray", ...args], dependencies(captured.io, mockFetch));
+    assert.equal(code, exitCode, label);
+    const stderr = captured.stderr.join("");
+    assert.match(stderr, expected, `${label}: ${stderr}`);
+    if (!mayNameAllowlist) {
+      assert.equal(stderr.includes("allowlist"), false, `${label} pointed at the key allowlists`);
+    }
+    // A 403 is never a balance problem.
+    assert.equal(/top up/i.test(stderr), false, `${label} suggested topping up`);
+  }
+});
+
 // -- Reference documents and 403 business codes, 2026-10-05 -------------------------------------
 
 /** A fake upload backend: sign the ticket, accept the PUT, commit - recording what was declared. */
