@@ -255,7 +255,7 @@ function urlOf(input: Parameters<typeof fetch>[0]): string {
   return typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
 }
 
-/** A usable quote in the job envelope: the real quote fields only (CONTRACT.md §3). */
+/** A usable quote in the job envelope: only the quote fields the API contract defines. */
 function quoteResponse(): Response {
   return Response.json({
     code: 200,
@@ -363,7 +363,7 @@ void test("--input-file and stdin strip the UTF-8 BOM written by Windows PowerSh
 
 // -- Restored from the 0.1 suite: errors and next-step advice ------------------------------------
 
-/** A `/v1/*` error body (CONTRACT.md §1a); the request ID travels in the header. */
+/** A `/v1/*` error body, as the API contract defines it; the request ID travels in the header. */
 function unifiedError(
   status: number,
   type: string,
@@ -530,8 +530,8 @@ void test("with SPARKRAY_API_KEY unset: no request goes out, the human form gets
 });
 
 void test("each 403 business code gets its own next step, and none of them is the allowlist one by mistake", async () => {
-  // The contract's 403 codes are 403, 40301 and 40302 on the job surface (CONTRACT.md §1b) and
-  // `permission_error` / `forbidden` on `/v1/*` (§1a); a refusal without either shape came from
+  // The API contract's 403 codes are 403, 40301 and 40302 on the job surface and
+  // `permission_error` / `forbidden` on `/v1/*`; a refusal without either shape came from
   // something in between.
   const forbidden = (body: unknown, contentType = "application/json"): typeof fetch => {
     return () =>
@@ -604,7 +604,7 @@ void test("each 403 business code gets its own next step, and none of them is th
 
 // -- Restored from the 0.1 suite: task commands --------------------------------------------------
 
-/** `POST /v1/tasks` accepted: HTTP 202, bare object, top-level taskId (CONTRACT.md §2). */
+/** `POST /v1/tasks` accepted, per the API contract: HTTP 202, bare object, top-level taskId. */
 function acceptedResponse(taskId: string): Response {
   return Response.json(
     {
@@ -653,7 +653,7 @@ void test("confirmed task creation sends and returns the stable idempotency key"
   assert.equal(code, 0, captured.stderr.join(""));
   assert.equal(requestHeaders.get("authorization"), "Bearer sk_cli_secret");
   assert.equal(requestHeaders.get("idempotency-key"), "idem_cli");
-  // The quoted amount goes along as expectedCost; there is no quote ID (CONTRACT.md §3).
+  // The quoted amount goes along as expectedCost; the API contract has no quote ID.
   assert.deepEqual(JSON.parse(requestBody), {
     model: "provider/model",
     input: { prompt: "hello", futureField: true },
@@ -764,7 +764,7 @@ void test("an unconfirmed purge sends no request at all", async () => {
   assert.match(declined.stderr.join(""), /operation canceled; nothing was changed/);
 });
 
-/** What purge destroys and what it keeps, in the contract's words (CONTRACT.md §2). */
+/** What purge destroys and what it keeps, in the API contract's words. */
 const PURGE_SCOPE = "inputs and outputs";
 
 void test("a confirmed purge states plainly that the billing records are kept", async () => {
@@ -836,7 +836,7 @@ void test("the help text and the confirmation for purge name the same deletion s
 });
 
 void test("the removed --retention flag is rejected as an unknown option before any request", async () => {
-  // CONTRACT.md §2: the create request has model, input, expectedCost, webhookUrl and
+  // In the API contract the create request has model, input, expectedCost, webhookUrl and
   // idempotencyKey; retention is set by the platform. Anything not listed is not public API.
   const help = captureIo();
   assert.equal(await runCli(["node", "sparkray", "run", "--help"], { io: help.io }), 0);
@@ -963,8 +963,8 @@ void test("when --wait fails after acceptance, the taskId and a recovery command
     dependencies(captured.io, mockFetch),
   );
 
-  // Transient poll errors are retried inside the wait; the wait then ends as a timeout
-  // (CONTRACT.md §4), and the task keeps running.
+  // Transient poll errors are retried inside the wait; the wait then ends as a timeout, as the
+  // API contract's wait rules say, and the task keeps running.
   assert.equal(code, 9, captured.stderr.join(""));
   const stderr = captured.stderr.join("");
   // Written out the moment the task is accepted: a wait can be interrupted by Ctrl-C and never
@@ -983,8 +983,8 @@ void test("when --wait fails after acceptance, the taskId and a recovery command
 
 void test("in human-readable mode, a wait that fails after acceptance carries the taskId and recovery command on the final error, with Next derived from the underlying error", async () => {
   // Two ways the wait can stop after acceptance: polling keeps answering 503, which is retried
-  // inside the wait until it times out (CONTRACT.md §4); or polling is refused outright because
-  // the key may create tasks but lacks read_tasks, which is never retried.
+  // inside the wait until it times out (the API contract's wait rules); or polling is refused
+  // outright because the key may create tasks but lacks read_tasks, which is never retried.
   const poll: Array<[string, () => Response, number, RegExp]> = [
     [
       "503",
