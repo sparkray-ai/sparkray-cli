@@ -1109,6 +1109,10 @@ void test("in human-readable mode, a wait that fails after acceptance carries th
     assert.match(tail, /Resume: sparkray wait sr_human_wait/, label);
     assert.match(tail, /--idempotency-key idem_human/, label);
     assert.match(tail, next, `${label}: ${tail}`);
+    if (label === "403") {
+      // A refusal from the server keeps its own message and request ID on the error line.
+      assert.match(tail, /^Error: [^\n]*forbidden[^\n]* \(request req_poll\)\n/, tail);
+    }
     assert.equal(stderr.includes("sk_cli_secret"), false);
   }
 });
