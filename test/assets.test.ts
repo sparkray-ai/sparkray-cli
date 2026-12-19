@@ -184,7 +184,6 @@ void test("assets list rejects a removed source or an unknown sort before any re
 
 void test("removed asset commands and flags are gone", async () => {
   for (const args of [
-    ["assets", "usage"],
     ["characters", "list"],
     ["assets", "list", "--folder", "col_1"],
     ["assets", "save", "--url", "https://example.com/a.png"],
@@ -330,4 +329,37 @@ void test("bytes print in the binary units the asset API counts in", () => {
   assert.equal(formatBytes(1024), "1 KB");
   assert.equal(formatBytes(1843201), "1.8 MB");
   assert.equal(formatBytes(524288000), "500 MB");
+});
+
+void test("files import and Library V2 commands return unwrapped JSON", async () => {
+  const data = [{ uri: "sparkray://f/fil_1" }, { bytes: 7 }, { items: [] }, { id: "ent_1" }];
+  const h = harness(data.map(envelope));
+  assert.equal(await h.run("files", "import", "https://example.com/file.mp4", "--json"), 0);
+  assert.equal(await h.run("assets", "usage", "--json"), 0);
+  assert.equal(await h.run("assets", "characters", "list", "--limit", "3", "--cursor", "a+b", "--json"), 0);
+  assert.equal(await h.run("assets", "characters", "get", "ent_1", "--json"), 0);
+  assert.deepEqual(h.stdout.map(value => JSON.parse(value)), data);
+  assert.deepEqual(h.calls.map(c => c.url), [
+    `${API}/files/import`, `${API}/assets/usage`, `${API}/assets/entities?kind=character&cursor=a%2Bb&limit=3`, `${API}/assets/entities/ent_1`,
+  ]);
+  assert.deepEqual(h.calls[0]?.body, { url: "https://example.com/file.mp4" });
+});
+
+void test("prompt enhance only spends with approval and exposes the USD result", async () => {
+  const h = harness([envelope({ available: true, maxCostUsd: "0.006" }), envelope({ prompt: "sunset", costUsd: "0.001" })]);
+  assert.notEqual(await h.run("prompt", "enhance", "sun", "--json"), 0);
+  assert.equal(h.calls.length, 0);
+  assert.equal(await h.run("prompt", "enhance", "sun", "--task-type", "text-to-image",
+    "--approach", "polish", "--look", "anime", "--max-cost", "0.01", "--json"), 0);
+  assert.equal(h.calls[1]?.url, `${API}/prompts/enhance`);
+  assert.deepEqual(h.calls[1]?.body, { prompt: "sun", task: "text-to-image", approach: "polish", look: "anime" });
+  assert.equal(JSON.parse(h.stdout.at(-1)!).costUsd, "0.001");
+});
+
+void test("prompt enhance blocks a reservation above the script budget", async () => {
+  const h = harness([envelope({ available: true, maxCostUsd: "0.006" })]);
+  assert.notEqual(await h.run("prompt", "enhance", "sun", "--max-cost", "0.005"), 0);
+  assert.equal(h.calls.length, 1);
+  assert.equal(h.calls[0]?.method, "GET");
+  assert.equal(h.calls[0]?.headers.has("Authorization"), false);
 });

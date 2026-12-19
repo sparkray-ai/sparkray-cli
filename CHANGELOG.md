@@ -6,6 +6,7 @@ Requires `@sparkray/sdk` 0.2.0.
 
 ### Added
 
+- `files import`, `assets usage`, `assets characters list|get` and paid `prompt enhance` with a live USD budget check.
 - Mandatory spend guard on every paid command (`run`, `retry`, `chat`): quote first, refuse an
   unusable quote (missing, empty, zero, negative or malformed amount), a failed quote or "pricing
   unavailable", refuse a worst case above `--max-cost`, and send the quoted amount as `expectedCost`.
@@ -35,8 +36,8 @@ Requires `@sparkray/sdk` 0.2.0.
 
 - `tasks create|quote|get|wait|list|retry|purge` (replaced by the top-level commands above).
 - `files upload` / `files download-url` (replaced by `upload` / `download`).
-- `assets usage`, `characters list|get`, `assets save --url`, `assets save --index`,
-  `assets list --folder|--character|--cursor|--limit|--all`: those routes are not part of the API.
+- Top-level `characters list|get`, `assets save --url`, `assets save --index`,
+  `assets list --folder|--character|--cursor|--limit|--all`.
 - `--retention`: not part of the API.
 - Old quote fields in prompts and output (quote ID, quote-level estimated cost, maximum charge, quote expiry).
 - `webhooks verify --payload-version` and Base64 signatures (`webhooks` remains as an alias of `webhook`).

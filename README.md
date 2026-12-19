@@ -89,6 +89,10 @@ Input can be inline JSON, a file (`--input @input.json`), or stdin (`--input -`)
 | `purge <task-id>` | free | Permanently deletes a finished task's inputs and outputs; billing records stay. **Not cancel**: there is no way to stop a running task. |
 | `balance` | free | Available and held USD. |
 | `usage` | free | USD usage. `--from` / `--to` are UTC dates, both inclusive; default last 30 days. |
+| `files import <url>` | free | Import a direct file URL and print its temporary URI. |
+| `assets usage` | free | Storage usage and quota. |
+| `assets characters list` / `assets characters get <id>` | free | Browse Cast references with `--limit` and `--cursor`, then inspect an ID. |
+| `prompt enhance <prompt>` | paid | Optional `--task-type`, `--approach` and `--look`. Confirm the live maximum interactively or pass `--max-cost <usd>` for scripts. |
 | `upload <path>` | free | Uploads a file and prints its `sparkray://f/…` URI for model input (temporary, up to 24 h). |
 | `download <task-id>` | free | Saves an output to a file. The short-lived signed URL is printed only with `--print-url`. |
 | `chat <model> -m "…"` | **paid** | Quote, confirm, then stream a text model's reply. Never retried. |

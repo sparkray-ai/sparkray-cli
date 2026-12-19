@@ -26,6 +26,7 @@ import {
   type AssetSource,
   type CreateAssetInput,
   type CreatedTask,
+  type EnhancePromptInput,
   type ListAssetsOptions,
   type ListTasksOptions,
   type QuoteCheck,
@@ -841,6 +842,44 @@ export function createCli(dependencies: CliDependencies = {}): Command {
       outputValue(await client().getUsage(options), json(), io);
     });
 
+  program.command("files").description("import remote files")
+    .command("import")
+    .argument("<url>", "direct public HTTP(S) file URL")
+    .description("import a file for temporary use in model input")
+    .action(async (url: string) => {
+      const file = await client().importFile({ url });
+      if (json()) outputValue(file, true, io);
+      else io.stdout(`${file.uri}\n`);
+    });
+
+  program.command("prompt").description("work with prompts")
+    .command("enhance")
+    .argument("<prompt>")
+    .description("paid: rewrite a prompt without submitting a generation task")
+    .option("--task-type <task>", "target task, such as text-to-image")
+    .option("--model <id>", "target model")
+    .option("--approach <approach>", "rewrite approach", oneOf(["balanced", "expand", "tighten", "polish", "structure"]))
+    .option("--look <look>", "visual style", oneOf(["cinematic", "photoreal", "anime", "illustration", "3d-render", "product-shot"]))
+    .option("--idempotency-key <key>", "reuse only for an unchanged request")
+    .option("--max-cost <usd>", "maximum reservation in USD, required without a terminal")
+    .option("--yes", "with --max-cost, skip the interactive confirmation")
+    .action(async (prompt: string, options: Omit<EnhancePromptInput, "prompt"> & SpendFlags & { idempotencyKey?: string }) => {
+      const { yes, maxCost, idempotencyKey, ...input } = options;
+      const policy = resolveSpendPolicy(options, io.stdinIsTTY);
+      const sdk = client();
+      const offer = await sdk.getPromptEnhanceOffer();
+      const quote = { amountUsd: offer.available === true ? offer.maxCostUsd : undefined };
+      const check = evaluateQuote(quote, { maxCostUsd: policy.maxCostUsd });
+      if (policy.prompt && !(await io.confirm(`Enhance this prompt? Up to USD ${check.amountUsd} will be reserved.`)))
+        throw new CliSpendRefusedError("Prompt enhancement canceled.");
+      const result = await sdk.enhancePrompt({ ...input, prompt }, { idempotencyKey });
+      if (json()) outputValue(result, true, io);
+      else {
+        io.stdout(`${result.prompt}\n`);
+        io.stderr(`${result.settled ? "Charged" : "Reserved"} USD ${result.costUsd}\n`);
+      }
+    });
+
   program
     .command("upload")
     .argument("<path>", "local file to upload")
@@ -1004,6 +1043,24 @@ export function createCli(dependencies: CliDependencies = {}): Command {
     .description(
       "keep files in your asset library and reference them as sparkray://a/<id> in model input",
     );
+  assets.command("usage").description("show library storage usage and limits")
+    .action(async () => {
+      const usage = await client().getAssetsUsage();
+      if (json()) outputValue(usage, true, io);
+      else io.stdout(`${usage.count}/${usage.maxCount} files, ${formatBytes(usage.bytes)} of ${formatBytes(usage.limitBytes)}\n`);
+    });
+  const characters = assets.command("characters").description("browse saved characters");
+  characters.command("list")
+    .option("--limit <count>", "page size (1-100)", integer)
+    .option("--cursor <cursor>", "continue from nextCursor")
+    .action(async (options: { limit?: number; cursor?: string }) => {
+      const page = await client().listAssetEntities({ ...options, kind: "character" });
+      outputValue(page, json(), io);
+    });
+  characters.command("get").argument("<id>").description("show a character and reference images")
+    .action(async (id: string) => {
+      outputValue(await client().getAssetEntity(id), json(), io);
+    });
   assets
     .command("list")
     .option("--kind <kind>", "image, video, or audio", oneOf(ASSET_KINDS))
