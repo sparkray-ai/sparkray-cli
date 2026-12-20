@@ -4,8 +4,8 @@ The official command-line client for [SparkRay](https://sparkray.ai). `sparkray`
 your connection and key, browse models, get a free price quote, run image / video / audio models,
 wait for results and download them, from a terminal or a CI job.
 
-Every paid command quotes first and refuses to spend when the price is unknown, above your limit,
-or cannot be confirmed. See [Spend safety](#spend-safety).
+`run`, `retry` and `chat` quote before spending. [Audio transcription](#transcribe-a-recording)
+is a direct paid request with no client-side quote or price cap. See [Spend safety](#spend-safety).
 
 Built on [`@sparkray/sdk`](https://github.com/sparkray-ai/sparkray-sdk). Node.js 22.13 or later.
 
@@ -96,6 +96,8 @@ Input can be inline JSON, a file (`--input @input.json`), or stdin (`--input -`)
 | `upload <path>` | free | Uploads a file and prints its `sparkray://f/…` URI for model input (temporary, up to 24 h). |
 | `download <task-id>` | free | Saves an output to a file. The short-lived signed URL is printed only with `--print-url`. |
 | `chat <model> -m "…"` | **paid** | Quote, confirm, then stream a text model's reply. Never retried. |
+| `audio transcribe <file> --model <id>` | **paid** | Send a local recording for transcription immediately. |
+| `webhooks replay <delivery-id>` | free | Send the event again and print the new delivery receipt. |
 | `webhook verify` | local | Checks a delivery's signature. |
 | `assets list\|get\|save\|rename\|favorite\|unfavorite\|delete` | free | Your long-lived asset library (`sparkray://a/…`). |
 | `docs search [words]` | local | Searches the bundled documentation index. |
@@ -103,9 +105,45 @@ Input can be inline JSON, a file (`--input @input.json`), or stdin (`--input -`)
 Global flags: `--json`, `--api-base-url`, `--timeout-ms`, `--max-retries` (0–5). `sparkray <command> --help`
 shows every option.
 
+## Transcribe a recording
+
+Choose a callable model ending in `/speech-to-text` from `sparkray models list`. The key needs
+`run_models`. **This command spends immediately.** The multipart endpoint accepts no
+`expectedCost`, so check the price and set a spending limit on the API key before use.
+
+```sh
+sparkray audio transcribe interview.mp3 --model "$MODEL" --language en \
+  --prompt "SparkRay interview" --format text --out interview.txt
+```
+
+The local recording must be readable, nonempty and at most 25 MiB (26,214,400 bytes).
+`--format json` (default) or `--format text` selects the API response. Both print the transcript
+to stdout and the idempotency key to stderr. `--json` prints one object with `text` and
+`idempotencyKey` instead. `--out` also saves the transcript as plain UTF-8 in a new file.
+
+A 504 `transcription_pending` means processing continues. Check `sparkray list` or run
+`sparkray wait <task-id>` if the error includes an ID. Do not start another paid request.
+
+## Replay a webhook
+
+Use a key with `manage_webhooks` and the original delivery ID from `X-SparkRay-Delivery`.
+Replay sends the event to its destination again and can trigger actions there.
+
+```sh
+sparkray webhooks replay "$DELIVERY_ID" --idempotency-key "$REPLAY_KEY" --json
+```
+
+The result contains the new delivery's `id`, `status`, `eventType` and `idempotencyKey`.
+A queued delivery still awaits a response. Check the delivery ID and workspace for a 404
+or the destination and delivery state for a 409.
+
+Both commands send one POST, even with `--max-retries`. Each generates a UUIDv4 unless you
+supply `--idempotency-key`. For scripts, save a fresh non-secret key before calling. If the
+connection drops, check the outcome first and reuse that same key only for an identical request.
+
 ## Spend safety
 
-Every paid command (`run`, `retry`, `chat`) follows the same rule:
+The following rules apply to `run`, `retry` and `chat`:
 
 | Terminal | `--max-cost` | `--yes` | What happens |
 | --- | --- | --- | --- |
@@ -130,8 +168,8 @@ In every row:
 
 ## Scripts and CI
 
-Keep the free quote, the paid run and resuming a wait as three separate steps. Nothing paid runs
-unless the script says so with `--max-cost`.
+Keep the free quote, the paid run and resuming a wait as three separate steps. In this workflow, `run`
+requires a script to set `--max-cost`.
 
 **1. Quote (free).** Fails with exit 5 when there is no usable price.
 
@@ -181,10 +219,11 @@ single JSON document and errors are one JSON object on stderr, including `exitCo
 
 ## Errors and retries
 
-- Every API error shows the request ID: `Error: … (request req_…)`. Quote it when you contact support.
+- When available, API errors include the request ID: `Error: … (request req_…)`. Quote it when you contact support.
 - Reads, quotes, purges and creates that carry an idempotency key are retried automatically on
   network errors, 429 and 5xx (2 retries by default, exponential backoff, `Retry-After` honored).
-  400, 401, 402, 403, 404 and 409 are never retried. `chat` streams are never retried.
+  400, 401, 402, 403, 404 and 409 are never retried.
+  `chat` streams, `audio transcribe` and `webhooks replay` are never retried.
 - A 403 means the key lacks a permission or is restricted. Topping up does not fix it.
 - A task that is "being verified" exists. Keep its ID and keep polling; do not resubmit.
 

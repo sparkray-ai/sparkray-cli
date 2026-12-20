@@ -66,6 +66,7 @@ import {
   resolveSpendPolicy,
   type SpendFlags,
 } from "./spend.js";
+import { SubmissionError, submitOnce, type TranscribeOptions } from "./submissions.js";
 
 interface GlobalOptions {
   json?: boolean;
@@ -157,7 +158,7 @@ class TaskAcceptedButWaitFailedError extends Error {
 export interface CliDependencies {
   io?: CliIo;
   createClient?: (options: SparkRayClientOptions) => SparkRayClient;
-  /** Used by `download` to fetch the signed URL; defaults to the global fetch. */
+  /** Used for downloads and direct API requests; defaults to the global fetch. */
   fetch?: typeof fetch;
 }
 
@@ -298,6 +299,13 @@ function checkJson(check: QuoteCheck): Record<string, string> {
 }
 
 function describeError(error: unknown): CliErrorDetails {
+  if (error instanceof SubmissionError) {
+    return {
+      ...describeError(error.cause),
+      idempotencyKey: error.idempotencyKey,
+      ...(error.taskId ? { taskId: error.taskId, recover: `sparkray wait ${error.taskId}` } : {}),
+    };
+  }
   const exitCode = exitCodeFor(
     error instanceof TaskAcceptedButWaitFailedError ? error.cause : error,
   );
@@ -1040,10 +1048,46 @@ export function createCli(dependencies: CliDependencies = {}): Command {
       },
     );
 
+  program
+    .command("audio")
+    .description("work with recordings")
+    .command("transcribe")
+    .argument("<file>", "local recording up to 25 MiB")
+    .description("transcribe a recording (paid, sent immediately without a price cap)")
+    .requiredOption("--model <id>", "choose a callable /speech-to-text model from sparkray models list")
+    .option("--format <format>", "API response format (json or text)", oneOf(["json", "text"]), "json")
+    .option("--language <code>", "spoken language code")
+    .option("--prompt <text>", "context for the transcription")
+    .option("--out <path>", "save the transcript as a new UTF-8 text file")
+    .option("--idempotency-key <key>", "reuse for the same recording and options, generated if omitted")
+    .action(async (path: string, options: TranscribeOptions) => {
+      const result = await submitOnce(clientOptions(program, io.env), fetchImplementation, {
+        path,
+        options,
+      });
+      if (json()) outputValue(result, true, io);
+      else {
+        io.stderr(`Idempotency-Key: ${result.idempotencyKey}\n`);
+        outputValue(result.text, false, io);
+      }
+    });
+
   const webhook = program
     .command("webhook")
     .alias("webhooks")
-    .description("check SparkRay webhook deliveries");
+    .description("verify or replay SparkRay webhook deliveries");
+  webhook
+    .command("replay")
+    .argument("<delivery-id>", "delivery to send again")
+    .description("send an event again to its webhook destination")
+    .option("--idempotency-key <key>", "reuse for the same replay, generated if omitted")
+    .action(async (deliveryId: string, options: { idempotencyKey?: string }) => {
+      const result = await submitOnce(clientOptions(program, io.env), fetchImplementation, {
+        deliveryId,
+        options,
+      });
+      outputValue(result, json(), io);
+    });
   webhook
     .command("verify")
     .option("--body-file <path>", "the raw, unmodified request body; - or omitted reads stdin", "-")
@@ -1320,6 +1364,11 @@ export async function runCli(
     io.stderr(
       `Error: ${details.error}${details.requestId ? ` (request ${details.requestId})` : ""}\n`,
     );
+    if (error instanceof SubmissionError) {
+      io.stderr(`Idempotency-Key: ${error.idempotencyKey}\n`);
+      if (details.recover) io.stderr(`Check task: ${details.recover}\n`);
+      return details.exitCode;
+    }
     if (error instanceof TaskAcceptedButWaitFailedError) {
       io.stderr(
         `Task ${error.taskId} exists and may still be running; only the local wait stopped. Do not run the create again.\n` +
