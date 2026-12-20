@@ -8,6 +8,8 @@ import { Command, CommanderError, InvalidArgumentError } from "commander";
 
 import {
   DEFAULT_SERVICE_BASE_URL,
+  compareQuotes,
+  quoteBatch,
   evaluateQuote,
   searchDocumentation,
   SparkRayApiError,
@@ -35,6 +37,8 @@ import {
   type TaskState,
   type UsageOptions,
 } from "@sparkray/sdk";
+import { executeBatch, manifest } from "./batch.js";
+import { hiddenKey, loadLocal, saveLocal } from "./local.js";
 import { CliSpendRefusedError, CliUsageError, EXIT, exitCodeFor } from "./exit-codes.js";
 import {
   defaultCliIo,
@@ -82,6 +86,7 @@ interface PaidCommandOptions extends SpendFlags, WaitFlags {
 }
 
 interface RunCommandOptions extends PaidCommandOptions, InputFlags {
+  download?: string;
   webhookUrl?: string;
 }
 
@@ -245,13 +250,13 @@ function readStoredConfig(env: NodeJS.ProcessEnv = process.env): {
   }
 }
 
-function clientOptions(program: Command): SparkRayClientOptions {
+function clientOptions(program: Command, env: NodeJS.ProcessEnv): SparkRayClientOptions {
   const options = program.opts<GlobalOptions>();
-  const stored = readStoredConfig();
-  const apiBaseUrl = options.apiBaseUrl ?? process.env.SPARKRAY_API_BASE_URL ?? stored.apiBaseUrl;
+  const stored = readStoredConfig(env);
+  const apiBaseUrl = options.apiBaseUrl ?? env.SPARKRAY_API_BASE_URL ?? stored.apiBaseUrl;
   const serviceBaseUrl =
-    options.serviceBaseUrl ?? process.env.SPARKRAY_SERVICE_BASE_URL ?? stored.serviceBaseUrl;
-  const apiKey = process.env.SPARKRAY_API_KEY ?? stored.apiKey;
+    options.serviceBaseUrl ?? env.SPARKRAY_SERVICE_BASE_URL ?? stored.serviceBaseUrl;
+  const apiKey = env.SPARKRAY_API_KEY ?? stored.apiKey;
   return {
     ...(apiKey === undefined ? {} : { apiKey }),
     ...(apiBaseUrl === undefined ? {} : { apiBaseUrl }),
@@ -406,7 +411,7 @@ export function createCli(dependencies: CliDependencies = {}): Command {
       writeErr: (text) => io.stderr(text),
     });
 
-  const client = () => createClient(clientOptions(program));
+  const client = () => createClient(clientOptions(program, io.env));
   const json = () => isJson(program);
 
   /** Prints the task identity to stderr the moment it exists, so an interrupted wait can resume. */
@@ -464,11 +469,66 @@ export function createCli(dependencies: CliDependencies = {}): Command {
     return check;
   }
 
+  const auth = program.command("auth").description("manage the local API key");
+  const configPath = join(io.env.SPARKRAY_CONFIG_DIR?.trim() || DEFAULT_CONFIG_DIR, "config.json");
+  async function verifyKey(apiKey: string) {
+    if (!apiKey || /\s/.test(apiKey)) throw new CliUsageError("Provide one non-empty API key.");
+    try {
+      const sdk = createClient({
+        ...clientOptions(program, io.env), apiKey,
+        fetch: async (input, init) => {
+          const route = new URL(input instanceof Request ? input.url : input);
+          const balance = new URL("/api/v1/balance", route);
+          const response = await fetchImplementation(balance, { ...init, redirect: "error" });
+          // Older API deployments expose only the SDK's documented balance route.
+          if (response.status !== 404) return response;
+          await response.body?.cancel();
+          return fetchImplementation(route, { ...init, redirect: "error" });
+        },
+      });
+      const balance = await sdk.getBalance();
+      if (typeof balance.available !== "string" && typeof balance.balance !== "string")
+        throw new Error();
+    } catch {
+      // Never forward an authentication response that might echo credentials.
+      io.stderr(json() ? JSON.stringify({ error: "Could not verify the key or read the balance.", exitCode: EXIT.AUTH }) + "\n" : "Could not verify the key or read the balance. Check the key and its read_balance permission.\n");
+      throw new CliReportedFailure(EXIT.AUTH);
+    }
+  }
+  auth.command("login").description("verify a key and save it privately")
+    .option("--api-key-stdin", "read one API key from standard input")
+    .action(async (options: { apiKeyStdin?: boolean }) => {
+      if (!options.apiKeyStdin && !io.stdinIsTTY) throw new CliUsageError("Use --api-key-stdin when piping a key.");
+      const key = (await (options.apiKeyStdin ? io.readStdin() : hiddenKey())).trim();
+      const config = loadLocal(configPath) ?? {};
+      await verifyKey(key);
+      saveLocal(configPath, { ...config, apiKey: key });
+      outputValue(json() ? { saved: true } : "Verified and saved the API key.", json(), io);
+    });
+  auth.command("status").description("verify the active key without displaying it")
+    .action(async () => {
+      const key = clientOptions(program, io.env).apiKey;
+      if (!key) throw new TypeError("SPARKRAY_API_KEY is required. Run sparkray auth login.");
+      await verifyKey(key);
+      const source = io.env.SPARKRAY_API_KEY ? "environment" : "config";
+      outputValue(json() ? { authenticated: true, source } : `Authenticated via ${source}.`, json(), io);
+    });
+  auth.command("logout").description("remove the saved key, leaving the environment unchanged")
+    .action(() => {
+      const config = loadLocal(configPath);
+      if (config && "apiKey" in config) {
+        delete config.apiKey;
+        saveLocal(configPath, config);
+      }
+      outputValue(json() ? { saved: false, environmentKey: Boolean(io.env.SPARKRAY_API_KEY) } :
+        "No key saved." + (io.env.SPARKRAY_API_KEY ? " SPARKRAY_API_KEY is still active." : ""), json(), io);
+    });
+
   program
     .command("status")
     .description("check whether the public API is reachable; no API key needed")
     .action(async () => {
-      const options = clientOptions(program);
+      const options = clientOptions(program, io.env);
       const startedAt = Date.now();
       const status = await createClient(options).getStatus();
       const elapsedMs = Date.now() - startedAt;
@@ -493,7 +553,7 @@ export function createCli(dependencies: CliDependencies = {}): Command {
         checks.push({ check, ok, detail });
         if (!json()) io.stdout(`${ok ? "ok  " : "FAIL"}  ${check}: ${detail}\n`);
       };
-      const key = io.env.SPARKRAY_API_KEY ?? clientOptions(program).apiKey;
+      const key = io.env.SPARKRAY_API_KEY ?? clientOptions(program, io.env).apiKey;
       if (!key) {
         record("api key", false, "SPARKRAY_API_KEY is not set");
       } else {
@@ -547,7 +607,7 @@ export function createCli(dependencies: CliDependencies = {}): Command {
         }
       }
       if (json()) outputValue({ ok: checks.every((item) => item.ok), checks }, true, io);
-      if (!authenticated) throw new CliDoctorFailure(reachable || !key ? EXIT.AUTH : EXIT.NETWORK);
+      if (!authenticated) throw new CliReportedFailure(reachable || !key ? EXIT.AUTH : EXIT.NETWORK);
     });
 
   const docs = program.command("docs").description("discover first-party SparkRay documentation");
@@ -622,6 +682,40 @@ export function createCli(dependencies: CliDependencies = {}): Command {
         integer,
       );
 
+  inputOptions(program.command("compare").argument("<models...>").description("compare free USD quotes"))
+    .action(async (models: string[], options: InputFlags) => {
+      if (models.length < 2) throw new CliUsageError("Provide at least two model IDs.");
+      const { input } = await readInputObject(options, io);
+      const rows = await compareQuotes(client(), models, input);
+      if (json()) return outputValue(rows, true, io);
+      const width = Math.max(5, ...models.map(model => model.length));
+      io.stdout(`${"Model".padEnd(width)}  USD           Unit\n`);
+      for (const row of rows)
+        io.stdout(`${row.model.padEnd(width)}  ${(row.usdAmount ?? "—").padEnd(12)}  ${row.unit ?? row.error}\n`);
+    });
+
+  const batch = program.command("batch").description("quote and run local JSONL or CSV manifests");
+  batch.command("quote").argument("<manifest>").description("quote every row without creating tasks")
+    .action(async (path: string) => {
+      const plan = await quoteBatch(client(), await manifest(path));
+      if (json()) return outputValue(plan, true, io);
+      for (const row of plan.items) io.stdout(`${row.model}  USD ${row.amountUsd}  up to ${row.worstCaseUsd}\n`);
+      io.stdout(`Total USD ${plan.totalUsd}, worst case USD ${plan.worstCaseUsd}\n`);
+    });
+  batch.command("run").argument("<manifest>").description("paid, guarded batch with automatic resume")
+    .requiredOption("--max-total-cost <usd>", "maximum combined worst case in USD")
+    .option("--concurrency <count>", "parallel tasks (1–64)", integer, 4)
+    .option("--state-file <path>", "checkpoint path (default: beside manifest)")
+    .option("--download <dir>", "save all available output files")
+    .action(async (path: string, options: Parameters<typeof executeBatch>[2]) => {
+      if (options.concurrency < 1 || options.concurrency > 64) throw new CliUsageError("Concurrency must be 1–64.");
+      parseMaxCost(options.maxTotalCost);
+      const result = await executeBatch(client(), path, options, fetchImplementation);
+      if (json()) return outputValue(result, true, io);
+      for (const task of result.tasks) io.stdout(`${task.taskId}  ${task.state}  ${task.downloads?.join(" ") ?? ""}\n`);
+      io.stdout(`Worst case USD ${result.worstCaseUsd}. State saved to ${result.stateFile}\n`);
+    });
+
   inputOptions(
     program
       .command("quote")
@@ -649,12 +743,14 @@ export function createCli(dependencies: CliDependencies = {}): Command {
       program
         .command("run")
         .argument("<model>", "exact model ID")
+        .option("--download <dir>", "save all available output files after success")
         .option("--webhook-url <url>", "public HTTPS URL notified when the task finishes")
         .description(
           "paid: quote, confirm, create a task, and wait for it. Without a terminal, --max-cost is required",
         ),
     ),
   ).action(async (model: string, options: RunCommandOptions) => {
+    if (options.download && options.wait === false) throw new CliUsageError("--download requires waiting. Remove --no-wait.");
     const wait = taskWaitOptions(options);
     const { input, fromStdin } = await readInputObject(options, io);
     const policy = resolveSpendPolicy(options, io.stdinIsTTY && !fromStdin);
@@ -676,7 +772,16 @@ export function createCli(dependencies: CliDependencies = {}): Command {
       outputValue(json() ? { accepted: created, quote: checkJson(check) } : created, json(), io);
       return;
     }
-    printTask(await waitAfterAccepted(sdk, created, wait));
+    const task = await waitAfterAccepted(sdk, created, wait);
+    if (!options.download) return printTask(task);
+    try {
+      const downloads = await sdk.downloadOutputs(task, options.download, fetchImplementation);
+      if (json()) return outputValue({ ...task, downloads }, true, io);
+      printTask(task);
+      for (const path of downloads) io.stdout(`Saved ${path}\n`);
+    } catch (error) {
+      throw new TaskAcceptedButWaitFailedError(task.taskId, created.idempotencyKey, error);
+    }
   });
 
   program
@@ -1178,11 +1283,11 @@ export function createCli(dependencies: CliDependencies = {}): Command {
   return program;
 }
 
-/** `doctor` found a problem; its own output already said what. */
-class CliDoctorFailure extends Error {
+/** The command already reported the failure without exposing sensitive details. */
+class CliReportedFailure extends Error {
   constructor(readonly exitCode: number) {
-    super("doctor found a problem");
-    this.name = "CliDoctorFailure";
+    super("command failed");
+    this.name = "CliReportedFailure";
   }
 }
 
@@ -1200,7 +1305,7 @@ export async function runCli(
     await program.parseAsync(argv);
     return EXIT.OK;
   } catch (error) {
-    if (error instanceof CliDoctorFailure) return error.exitCode;
+    if (error instanceof CliReportedFailure) return error.exitCode;
     if (error instanceof CommanderError) {
       // commander has already written the usage error to stderr through configureOutput.
       if (error.exitCode === 0) return EXIT.OK;

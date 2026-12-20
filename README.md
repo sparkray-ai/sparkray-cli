@@ -227,3 +227,28 @@ npm test            # builds, then runs the offline test suite against local stu
 ## More
 
 [Documentation](https://sparkray.ai/docs) · [Security](SECURITY.md) · [License](LICENSE)
+
+## Authentication and local batches
+
+Run `sparkray auth login` for a hidden prompt or pipe a key from a secret manager into
+`sparkray auth login --api-key-stdin`. It verifies balance access before replacing the local
+configuration with a private file (0600). `sparkray auth status` verifies the active key.
+`sparkray auth logout` removes the saved key. An environment key still takes precedence.
+
+Use `sparkray compare <model1> <model2> --input @input.json --json` to compare USD quotes.
+Leave off `--json` for a table. No generation is created. For a paid single run add
+`--download out` to save available outputs after the task succeeds.
+
+A JSONL manifest has one `{"model":"<model-id>","input":{"prompt":"snow"}}` object per line.
+CSV uses the header `model,input` and rows such as `<model-id>,"{""prompt"":""snow""}"`.
+
+```sh
+sparkray batch quote shots.jsonl
+# Paid. Replace the limit with your approved maximum.
+sparkray batch run shots.jsonl --max-total-cost 2 --concurrency 4 --state-file shots.state.json --download out
+```
+
+The total includes each row's worst case. Resume with the same manifest and state file
+(default `<manifest>.sparkray-state.json`). Keep both private. Accepted IDs are saved before
+waiting. The same ordered manifest always derives the same keys, even after a lost response.
+A changed price can stop a replay. Check the original task before starting any new request.
