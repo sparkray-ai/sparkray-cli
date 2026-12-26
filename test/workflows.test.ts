@@ -189,3 +189,139 @@ void test("lost create response reuses the same row key and exact amount", async
   assert.equal(attempts.length, 2);
   assert.equal(new Set(attempts).size, 1);
 });
+
+void test("batch run uses a sliding concurrency pool: fast rows complete without waiting for a slow row and order is preserved", async (t) => {
+  const { dir, out, io } = await fixture(t);
+  const file = join(dir, "sliding.jsonl");
+  const state = join(dir, "sliding-state.json");
+  await writeFile(
+    file,
+    [0, 1, 2, 3].map((idx) => JSON.stringify({ model: "m", input: { idx } })).join("\n") + "\n",
+  );
+
+  const client = new SparkRayClient({ apiKey: "test" });
+  let active = 0;
+  let peak = 0;
+  let releaseSlow!: () => void;
+  const slowGate = new Promise<void>((resolve) => {
+    releaseSlow = resolve;
+  });
+  const started: number[] = [];
+  const finished: number[] = [];
+
+  client.quoteTask = async () => ({ amountUsd: "0.05" });
+  client.createTask = async (row, opts) => {
+    const idx = Number(row.input?.idx);
+    started.push(idx);
+    active += 1;
+    peak = Math.max(peak, active);
+    return {
+      taskId: `task_${idx}`,
+      state: "queued",
+      pendingVerification: false,
+      idempotencyKey: opts!.idempotencyKey!,
+    };
+  };
+  client.waitForTask = async (taskId) => {
+    const idx = Number(taskId.split("_")[1]);
+    if (idx === 0) {
+      await slowGate;
+    } else {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    finished.push(idx);
+    active -= 1;
+    // Once all 3 fast rows (1, 2, 3) finish while row 0 is still gated, release row 0!
+    // Under old chunk-barrier batching, rows 2 & 3 could NEVER start before row 0 finished (deadlock).
+    if (finished.length === 3) {
+      releaseSlow();
+    }
+    return { taskId, model: "m", state: "succeeded", cost: "0.05", settled: true };
+  };
+
+  const code = await runCli(
+    [
+      "node",
+      "sr",
+      "--json",
+      "batch",
+      "run",
+      file,
+      "--state-file",
+      state,
+      "--concurrency",
+      "2",
+      "--max-total-cost",
+      "1.00",
+    ],
+    { io, createClient: () => client },
+  );
+
+  assert.equal(code, 0, out.join(""));
+  assert.equal(peak, 2, "concurrency cap must be enforced");
+  assert.deepEqual(finished, [1, 2, 3, 0], "fast items must finish without waiting for slow item 0");
+  const parsed = JSON.parse(out.join("")) as { tasks: Array<{ taskId: string }> };
+  assert.deepEqual(
+    parsed.tasks.map((task) => task.taskId),
+    ["task_0", "task_1", "task_2", "task_3"],
+    "result ordering must strictly match manifest order",
+  );
+});
+
+void test("batch sliding pool stops starting new rows on failure while letting in-flight accepted rows persist state", async (t) => {
+  const { dir, io } = await fixture(t);
+  const file = join(dir, "fail-sliding.jsonl");
+  const state = join(dir, "fail-sliding-state.json");
+  await writeFile(
+    file,
+    [0, 1, 2, 3].map((idx) => JSON.stringify({ model: "m", input: { idx } })).join("\n") + "\n",
+  );
+
+  const client = new SparkRayClient({ apiKey: "test" });
+  const created: number[] = [];
+  client.quoteTask = async () => ({ amountUsd: "0.05" });
+  client.createTask = async (row, opts) => {
+    const idx = Number(row.input?.idx);
+    created.push(idx);
+    return {
+      taskId: `task_${idx}`,
+      state: "queued",
+      pendingVerification: false,
+      idempotencyKey: opts!.idempotencyKey!,
+    };
+  };
+  client.waitForTask = async (taskId) => {
+    const idx = Number(taskId.split("_")[1]);
+    if (idx === 1) {
+      throw new Error("row 1 failed");
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    return { taskId, model: "m", state: "succeeded", cost: "0.05", settled: true };
+  };
+
+  const code = await runCli(
+    [
+      "node",
+      "sr",
+      "batch",
+      "run",
+      file,
+      "--state-file",
+      state,
+      "--concurrency",
+      "2",
+      "--max-total-cost",
+      "1.00",
+    ],
+    { io, createClient: () => client },
+  );
+
+  assert.equal(code, 1);
+  // Only rows 0 and 1 were started; rows 2 and 3 must never be created after row 1 fails.
+  assert.deepEqual(created.sort(), [0, 1]);
+  const saved = JSON.parse(await readFile(state, "utf8")) as { items: Array<{ taskId?: string }> };
+  assert.equal(saved.items[0]?.taskId, "task_0");
+  assert.equal(saved.items[1]?.taskId, "task_1");
+  assert.equal(saved.items[2]?.taskId, undefined);
+  assert.equal(saved.items[3]?.taskId, undefined);
+});

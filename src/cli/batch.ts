@@ -155,7 +155,6 @@ export async function executeBatch(
   const worstCaseUsd = formatUsdNanos(total);
   evaluateQuote({ amountUsd: worstCaseUsd }, { maxCostUsd: options.maxTotalCost });
   saveLocal(statePath, state);
-  const tasks = [];
   async function execute(index: number) {
     const item = state.items[index]!;
     if (!item.taskId) {
@@ -180,13 +179,27 @@ export async function executeBatch(
       downloads: item.downloads,
     };
   }
-  for (let i = 0; i < rows.length; i += options.concurrency) {
-    const group = rows.slice(i, i + options.concurrency);
-    const settled = await Promise.allSettled(group.map((_, offset) => execute(i + offset)));
-    for (const result of settled) {
-      if (result.status === "rejected") throw result.reason;
-      tasks.push(result.value);
+  const tasks = new Array<Awaited<ReturnType<typeof execute>>>(rows.length);
+  const limit = Math.max(1, Math.min(options.concurrency, rows.length));
+  let next = 0;
+  let stopped = false;
+  let firstError: { index: number; reason: unknown } | undefined;
+
+  async function worker() {
+    while (!stopped && next < rows.length) {
+      const index = next++;
+      try {
+        tasks[index] = await execute(index);
+      } catch (reason) {
+        stopped = true;
+        if (!firstError || index < firstError.index) {
+          firstError = { index, reason };
+        }
+      }
     }
   }
+
+  await Promise.allSettled(Array.from({ length: limit }, worker));
+  if (firstError) throw firstError.reason;
   return { stateFile: statePath, worstCaseUsd, tasks };
 }
