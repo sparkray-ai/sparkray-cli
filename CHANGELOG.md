@@ -1,6 +1,12 @@
 # Changelog
 
-## 0.2.0 — Unreleased
+## 0.2.1 — 2026-12-26
+
+### Changed
+
+- Replaced the fixed-chunk `Promise.allSettled` barrier in `executeBatch` with a sliding concurrency worker pool, keeping deterministic manifest result ordering, concurrency caps, and failure/resume semantics while allowing fast rows to complete without waiting behind slow ones.
+
+## 0.2.0 — 2026-12-21
 
 Requires `@sparkray/sdk` 0.2.0.
 
