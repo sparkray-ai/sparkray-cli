@@ -1,0 +1,190 @@
+name: Build Windows standalone binary
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag to attach the Windows binary to (defaults to v<package.json version>)"
+        required: false
+        type: string
+  release:
+    types: [published]
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies and run tests
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+
+  build-windows-x64:
+    needs: verify
+    runs-on: windows-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      cli_version: ${{ steps.meta.outputs.cli_version }}
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      zip_name: ${{ steps.meta.outputs.zip_name }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@53b83947a5a98c8d113130e565377fae1a50d02f # v6.3.0
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Set up Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: latest
+
+      - name: Install dependencies and compile TypeScript
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          npm ci
+          npm run build
+
+      - name: Resolve release metadata
+        id: meta
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.release_tag }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $pkg = Get-Content -Raw package.json | ConvertFrom-Json
+          $version = $pkg.version.Trim()
+          $tag = if ($env:INPUT_TAG) { $env:INPUT_TAG.Trim() } elseif ($env:EVENT_TAG) { $env:EVENT_TAG.Trim() } else { "v$version" }
+          if ($tag -ne "v$version") {
+            throw "Release tag '$tag' does not match package.json version 'v$version'"
+          }
+          $zipName = "sparkray-$tag-windows-x64.zip"
+          "cli_version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "release_tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved CLI version $version -> $zipName"
+
+      - name: Build standalone Windows x64 executable
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path dist-win | Out-Null
+          bun build --compile --target=bun-windows-x64 scripts/standalone-entry.mjs --outfile dist-win/sparkray.exe
+          Get-Item dist-win/sparkray.exe | Format-List Name, Length
+
+      - name: Smoke-test standalone sparkray.exe on windows-latest
+        shell: pwsh
+        env:
+          CLI_VERSION: ${{ steps.meta.outputs.cli_version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $actualVersion = (& .\dist-win\sparkray.exe --version).Trim()
+          if ($LASTEXITCODE -ne 0 -or $actualVersion -ne $env:CLI_VERSION) {
+            throw "Version smoke test failed: exit=$LASTEXITCODE actual='$actualVersion' expected='$($env:CLI_VERSION)'"
+          }
+          Write-Host "Smoke test --version PASS: $actualVersion"
+
+          $helpText = (& .\dist-win\sparkray.exe --help) -join "`n"
+          if ($LASTEXITCODE -ne 0 -or $helpText -notmatch "Official CLI for the SparkRay public API") {
+            throw "Help smoke test failed: exit=$LASTEXITCODE"
+          }
+          Write-Host "Smoke test --help PASS ($($helpText.Length) chars)"
+
+          $docsJson = (& .\dist-win\sparkray.exe docs search image --json) -join "`n"
+          if ($LASTEXITCODE -ne 0) {
+            throw "docs search smoke test failed: exit=$LASTEXITCODE"
+          }
+          $docs = $docsJson | ConvertFrom-Json
+          if ($docs.Count -lt 1) {
+            throw "Expected at least one documentation match from sparkray.exe docs search"
+          }
+          Write-Host "Smoke test docs search PASS ($($docs.Count) entries)"
+
+      - name: Package zip archive and SHA256SUMS.txt
+        shell: pwsh
+        env:
+          CLI_VERSION: ${{ steps.meta.outputs.cli_version }}
+          ZIP_NAME: ${{ steps.meta.outputs.zip_name }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path release-assets | Out-Null
+          $zipPath = Join-Path "release-assets" $env:ZIP_NAME
+          Compress-Archive -Path "dist-win\sparkray.exe" -DestinationPath $zipPath -CompressionLevel Optimal -Force
+
+          New-Item -ItemType Directory -Force -Path verify-extract | Out-Null
+          Expand-Archive -Path $zipPath -DestinationPath verify-extract -Force
+          if (-not (Test-Path "verify-extract\sparkray.exe")) {
+            throw "sparkray.exe missing at archive root"
+          }
+          $extractedVersion = (& .\verify-extract\sparkray.exe --version).Trim()
+          if ($LASTEXITCODE -ne 0 -or $extractedVersion -ne $env:CLI_VERSION) {
+            throw "Extracted binary smoke test failed: exit=$LASTEXITCODE actual='$extractedVersion'"
+          }
+          Write-Host "Verified extracted zip archive binary: $extractedVersion"
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $sumsPath = Join-Path (Resolve-Path "release-assets").Path "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($sumsPath, "$hash  $($env:ZIP_NAME)`n", [System.Text.UTF8Encoding]::new($false))
+          Write-Host "SHA256: $hash  $($env:ZIP_NAME)"
+
+      - name: Upload release bundle artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64-release
+          path: release-assets/
+          retention-days: 7
+
+  attach-release-assets:
+    needs: build-windows-x64
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Download release bundle artifact
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: windows-x64-release
+          path: release-assets
+
+      - name: Verify checksum and upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build-windows-x64.outputs.release_tag }}
+          ZIP_NAME: ${{ needs.build-windows-x64.outputs.zip_name }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum -c SHA256SUMS.txt
+          gh release upload "$RELEASE_TAG" "$ZIP_NAME" "SHA256SUMS.txt" --repo "$REPO" --clobber
