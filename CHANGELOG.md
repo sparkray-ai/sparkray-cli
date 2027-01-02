@@ -8,6 +8,7 @@
   quote and within `--max-total-cost`. Other rows are left as they are.
 - Errors show the task ID and idempotency key whenever the SDK reports them, in both output modes.
   `--json` also has `outcomeUnknown` for a failed create.
+- A failed `prompt enhance` shows the idempotency key it was sent with, including a generated one.
 
 ### Changed
 
@@ -17,13 +18,17 @@
   without giving the other rows new keys. Editing a row that succeeded, was accepted, or may have been
   accepted is refused before any request.
 - State files from 0.2.1 and earlier still resume. Run the unchanged manifest once before editing it.
+- `batch run` locks its state file while it works. A second run on the same file stops before any request
+  instead of overwriting it. The lock of a run that was killed is taken over by the next one.
+- Rows that were never sent take the current price when a batch is resumed, within `--max-total-cost`.
+  Before, any change in price stopped the whole batch.
 
 ### Fixed
 
 - One failed row no longer blocks a batch for good, and fixing it no longer pays again for rows that had
   already succeeded.
 - A row whose create got no answer is sent again with its first key and price, even if the price has
-  changed since.
+  changed since. It stays protected from edits when that second try is refused for another reason.
 - A 403 for an unverified email or for a model the account cannot use no longer suggests changing the
   key's permissions.
 

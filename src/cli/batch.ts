@@ -7,12 +7,13 @@ import {
   quoteBatch,
   parseUsdNanos,
   formatUsdNanos,
+  SparkRayPriceChangedError,
   SparkRayTaskFailedError,
   type SparkRayClient,
   type QuoteTaskInput,
 } from "@sparkray/sdk";
 import { CliUsageError } from "./exit-codes.js";
-import { loadLocal, saveLocal } from "./local.js";
+import { loadLocal, lockLocal, saveLocal } from "./local.js";
 import { recoveryOf } from "./recovery.js";
 
 // CSV with RFC-style double-quote escaping, including embedded newlines in quoted JSON.
@@ -236,21 +237,39 @@ function resume(previous: BatchState, rows: QuoteTaskInput[], identity: string):
   return { identity: previous.identity, items };
 }
 
+interface BatchRunOptions {
+  maxTotalCost: string;
+  concurrency: number;
+  stateFile?: string;
+  download?: string;
+  retryFailed?: boolean;
+}
+
 export async function executeBatch(
   client: SparkRayClient,
   path: string,
-  options: {
-    maxTotalCost: string;
-    concurrency: number;
-    stateFile?: string;
-    download?: string;
-    retryFailed?: boolean;
-  },
+  options: BatchRunOptions,
   transport: typeof fetch,
 ) {
   const rows = await manifest(path);
   if (!options.maxTotalCost) throw new CliUsageError("A total USD cap is required.");
   const statePath = options.stateFile ?? path + ".sparkray-state.json";
+  // Two runs that save over each other lose track of what was paid for.
+  const unlock = lockLocal(statePath);
+  try {
+    return await executeLocked(client, rows, statePath, options, transport);
+  } finally {
+    unlock();
+  }
+}
+
+async function executeLocked(
+  client: SparkRayClient,
+  rows: QuoteTaskInput[],
+  statePath: string,
+  options: BatchRunOptions,
+  transport: typeof fetch,
+) {
   const identity = batchIdentity(rows);
   const previous = loadLocal(statePath) as unknown as BatchState | undefined;
   const state: BatchState = previous
@@ -287,17 +306,13 @@ export async function executeBatch(
       indexes.map((index) => rows[index]!),
       { concurrency: options.concurrency },
     );
-    return indexes.map((index, i) => ({ index, item: items[index]!, quote: plan.items[i]! }));
+    return indexes.map((index, i) => ({ item: items[index]!, quote: plan.items[i]! }));
   };
   const open = [...items.keys()].filter((index) => !items[index]!.taskId);
-  for (const { index, item, quote } of await quoteRows(open.filter((i) => !items[i]!.sent))) {
-    if (item.amountUsd && item.amountUsd !== quote.amountUsd)
-      throw new CliUsageError(
-        `Row ${index + 1} changed price. Verify the original request before retrying.`,
-      );
+  // Nothing was ever sent for these, so they simply take today's price. The cap below still applies.
+  for (const { item, quote } of await quoteRows(open.filter((i) => !items[i]!.sent))) {
     item.amountUsd = quote.amountUsd;
-    if (!item.worstCaseUsd || parseUsdNanos(quote.worstCaseUsd)! > parseUsdNanos(item.worstCaseUsd)!)
-      item.worstCaseUsd = quote.worstCaseUsd;
+    item.worstCaseUsd = quote.worstCaseUsd;
   }
   // A row that may already be accepted is sent again at its original price, whatever it costs now.
   // The quote only keeps the cap honest, so failing to get one must not block the recovery.
@@ -313,6 +328,8 @@ export async function executeBatch(
 
   async function submit(index: number): Promise<string> {
     const item = items[index]!;
+    /** An earlier run sent this row and never learned what became of it. */
+    const doubtful = item.sent === true;
     // Saved first: if this process dies before the answer, the next run knows a task may exist.
     item.sent = true;
     save();
@@ -325,7 +342,13 @@ export async function executeBatch(
     } catch (error) {
       const { taskId, outcomeUnknown } = recoveryOf(error);
       if (taskId) item.taskId = taskId;
-      if (taskId || outcomeUnknown === false) delete item.sent;
+      // A refusal settles this request, not an earlier one: a 401 or 429 comes before the server looks
+      // for the key. The price is checked after that, so a price refusal means the key has no task.
+      const absent =
+        error instanceof SparkRayPriceChangedError
+          ? outcomeUnknown !== true
+          : outcomeUnknown === false && !doubtful;
+      if (taskId || absent) delete item.sent;
       save();
       throw error;
     }

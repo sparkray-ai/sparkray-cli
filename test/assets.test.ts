@@ -363,3 +363,42 @@ void test("prompt enhance blocks a reservation above the script budget", async (
   assert.equal(h.calls[0]?.method, "GET");
   assert.equal(h.calls[0]?.headers.has("Authorization"), false);
 });
+
+void test("a failed prompt enhance shows the key it was sent with", async () => {
+  const offer = () => envelope({ available: true, maxCostUsd: "0.006" });
+  const lost = () => {
+    throw new TypeError("fetch failed");
+  };
+  const refused = (status: number, code: number, msg: string, reason: string) =>
+    Response.json({ code, msg, data: { reason } }, { status });
+
+  const h = harness([offer(), lost, offer(), lost]);
+  assert.notEqual(await h.run("prompt", "enhance", "sun", "--max-cost", "0.01", "--json"), 0);
+  const report = JSON.parse(h.stderr.at(-1)!);
+  const sent = h.calls[1]!.headers.get("idempotency-key");
+  assert.ok(sent);
+  assert.equal(report.idempotencyKey, sent);
+  assert.equal(report.outcomeUnknown, true);
+
+  h.stderr.length = 0;
+  assert.notEqual(await h.run("prompt", "enhance", "sun", "--max-cost", "0.01"), 0);
+  const next = h.calls[3]!.headers.get("idempotency-key")!;
+  assert.notEqual(next, sent);
+  assert.match(h.stderr.join(""), new RegExp(`Idempotency-Key: ${next}\\n.*reuse --idempotency-key ${next}\\.`));
+
+  // These two say that nothing was charged, and that key can only answer 409 from now on.
+  const failed = harness([
+    offer(),
+    refused(503, 50302, "Prompt enhancement failed. You were not charged.", "ENHANCEMENT_FAILED"),
+    offer(),
+    refused(409, 40900, "request does not match the saved operation", "CONFLICT"),
+  ]);
+  const again = ["prompt", "enhance", "sun", "--max-cost", "0.01", "--idempotency-key", "rewrite-1"];
+  assert.notEqual(await failed.run(...again), 0);
+  assert.match(failed.stderr.join(""), /You were not charged.*Idempotency-Key: rewrite-1\n/s);
+  assert.doesNotMatch(failed.stderr.join(""), /reuse --idempotency-key/);
+  failed.stderr.length = 0;
+  assert.notEqual(await failed.run(...again), 0);
+  assert.match(failed.stderr.join(""), /still running, or it failed without a charge/);
+  assert.doesNotMatch(failed.stderr.join(""), /sparkray get|reuse --idempotency-key/);
+});

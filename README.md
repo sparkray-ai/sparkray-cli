@@ -227,6 +227,9 @@ single JSON document and errors are one JSON object on stderr, including `exitCo
   `chat` streams, `audio transcribe` and `webhooks replay` are never retried.
 - A 403 means the key lacks a permission or is restricted, or that the account has to verify its email
   address or cannot use the model. The error says which. Topping up does not fix it.
+- If `prompt enhance` fails, it shows the key it used. With `--idempotency-key` and the same request, a
+  finished rewrite is returned without a second charge. A 409 means the first one is still running or
+  failed without a charge; after a failure, use a new key.
 - A task that is "being verified" exists. Keep its ID and keep polling; do not resubmit.
 
 ## Webhooks
@@ -303,9 +306,18 @@ again. To continue after a failed row, either:
 
 Both create new paid tasks for those rows only, at a new quote and within `--max-total-cost`. Rows that
 succeeded or are still running keep their tasks. If you edit one of those, or a row whose answer was
-lost, the command stops before creating anything and names the row.
+lost, the command stops before creating anything and names the row. A row whose answer was lost stays
+protected until the server returns its task or refuses its price, even if a later try fails with a 401
+or 429.
 
 Keep the state file once you have edited a manifest: it is the only record of which rows are paid for.
 Without it, an edited manifest is a new batch and every row is paid for again.
 
-A changed price can stop a replay. Check the original task before starting any new request.
+Rows that were never sent take the current price on each run, within `--max-total-cost`. A row that was
+sent keeps its first price. If the server refuses that price, no task was made for the row, and the next
+run quotes it again.
+
+Only one run can use a state file at a time. It holds `<state file>.lock` while it works, and a second
+run stops before creating anything. If a run is killed, the next one takes over its lock. When the
+command cannot tell whether the other run has ended, for example because it was started on another
+machine, it names the lock file for you to delete.

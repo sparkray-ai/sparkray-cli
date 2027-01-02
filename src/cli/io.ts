@@ -198,6 +198,8 @@ function describeForbidden(error: SparkRayApiError): string {
 export interface NextStepContext {
   /** An `assets` command. */
   assets?: boolean;
+  /** `prompt enhance`, whose keys do not behave like a task's. */
+  rewrite?: boolean;
 }
 
 /**
@@ -244,6 +246,9 @@ export function describeNextStep(
     return "Next: this idempotency key was already used for a different request. A changed request needs a new --idempotency-key.";
   }
   if (!(error instanceof SparkRayApiError)) return undefined;
+  if (context.rewrite === true && error.status === 409) {
+    return "Next: an earlier rewrite with this key is still running, or it failed without a charge. Wait a moment and run the same command again. If it failed, use a new --idempotency-key.";
+  }
   if (context.assets === true && error.status === 404) {
     return "Next: check the asset id. `sparkray assets list` shows the assets this key's library holds; a deleted asset is gone for good.";
   }

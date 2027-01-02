@@ -1,4 +1,5 @@
 import { CLI_VERSION } from "../generated/package-version.js";
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -16,6 +17,7 @@ import {
   SparkRayBudgetExceededError,
   SparkRayClient,
   SparkRayPermissionError,
+  SparkRayPriceChangedError,
   SparkRayQuoteUnusableError,
   SparkRaySpendDeclinedError,
   SparkRayStreamError,
@@ -59,7 +61,7 @@ import {
   type CliIo,
   type InputFlags,
 } from "./io.js";
-import { accountRefusal, recoveryOf } from "./recovery.js";
+import { accountRefusal, recoveryOf, withRewriteKey } from "./recovery.js";
 import {
   confirmSpend,
   describeQuote,
@@ -127,7 +129,7 @@ interface CliErrorDetails {
   taskId?: string;
   /** The idempotency key that went with that acceptance: only replaying it returns the same task. */
   idempotencyKey?: string;
-  /** Whether a failed create may still have made a task; absent when that is not known. */
+  /** Whether this failed create may still have made a task; absent when that is not known. */
   outcomeUnknown?: boolean;
   /** A recovery command that can be pasted straight back into the terminal. */
   recover?: string;
@@ -1022,7 +1024,7 @@ export function createCli(dependencies: CliDependencies = {}): Command {
     .option("--max-cost <usd>", "maximum reservation in USD, required without a terminal")
     .option("--yes", "with --max-cost, skip the interactive confirmation")
     .action(async (prompt: string, options: Omit<EnhancePromptInput, "prompt"> & SpendFlags & { idempotencyKey?: string }) => {
-      const { yes, maxCost, idempotencyKey, ...input } = options;
+      const { yes, maxCost, idempotencyKey = randomUUID(), ...input } = options;
       const policy = resolveSpendPolicy(options, io.stdinIsTTY);
       const sdk = client();
       const offer = await sdk.getPromptEnhanceOffer();
@@ -1030,7 +1032,9 @@ export function createCli(dependencies: CliDependencies = {}): Command {
       const check = evaluateQuote(quote, { maxCostUsd: policy.maxCostUsd });
       if (policy.prompt && !(await io.confirm(`Enhance this prompt? Up to USD ${check.amountUsd} will be reserved.`)))
         throw new CliSpendRefusedError("Prompt enhancement canceled.");
-      const result = await sdk.enhancePrompt({ ...input, prompt }, { idempotencyKey });
+      const result = await sdk.enhancePrompt({ ...input, prompt }, { idempotencyKey }).catch((error) => {
+        throw withRewriteKey(error, idempotencyKey);
+      });
       if (json()) outputValue(result, true, io);
       else {
         io.stdout(`${result.prompt}\n`);
@@ -1382,8 +1386,11 @@ function describeBatchFailure(error: CliBatchError, env: NodeJS.ProcessEnv): str
       return `Row ${row.row} (${facts.join(", ")}): ${message}${requestId ? ` (request ${requestId})` : ""}`;
     });
   lines.push(`State saved to ${error.stateFile}`);
-  const other = error.rows.find((row) => row.error !== undefined && row.status !== "failed")?.error;
-  if (other instanceof SparkRayApiError) {
+  const stopped = error.rows.find((row) => row.error !== undefined && row.status !== "failed");
+  const other = stopped?.error;
+  if (stopped?.status === "refused" && other instanceof SparkRayPriceChangedError) {
+    lines.push("Next: the price went up and nothing was created for this row. The next run asks for its price again.");
+  } else if (other instanceof SparkRayApiError) {
     const next = describeNextStep(other, env);
     if (next) lines.push(next);
   }
@@ -1465,7 +1472,7 @@ export async function runCli(
           ? `Idempotency-Key: ${details.idempotencyKey}\n` +
               (details.outcomeUnknown === false
                 ? ""
-                : `To send the same request again without a second task, reuse --idempotency-key ${details.idempotencyKey}.\n`)
+                : `To send the same request again without paying twice, reuse --idempotency-key ${details.idempotencyKey}.\n`)
           : `Task ${details.taskId} exists and may still be running. Do not run the create again.\n` +
               `Resume: sparkray wait ${details.taskId}\n`,
       );
@@ -1475,6 +1482,7 @@ export async function runCli(
     }
     const next = describeNextStep(cause, io.env, {
       assets: activeCommand?.parent?.name() === "assets",
+      rewrite: activeCommand?.name() === "enhance",
     });
     if (next) io.stderr(`${next}\n`);
     return details.exitCode;

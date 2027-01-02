@@ -1,3 +1,5 @@
+import { SparkRayApiError, SparkRayError } from "@sparkray/sdk";
+
 /**
  * What an SDK error says about a paid task. Read defensively: SDK releases up to 0.2.1 set none of
  * these on a failed create.
@@ -7,7 +9,10 @@ export interface RecoveryDetails {
   taskId?: string;
   /** The key the create was sent with. */
   idempotencyKey?: string;
-  /** `true`: the task may exist. `false`: nothing was created. Absent: not known either way. */
+  /**
+   * `true`: the task may exist. `false`: this call created nothing, whatever earlier calls with the
+   * same key did. Absent: not known either way.
+   */
   outcomeUnknown?: boolean;
 }
 
@@ -19,6 +24,20 @@ export function recoveryOf(error: unknown): RecoveryDetails {
     ...(typeof idempotencyKey === "string" && idempotencyKey ? { idempotencyKey } : {}),
     ...(typeof outcomeUnknown === "boolean" ? { outcomeUnknown } : {}),
   };
+}
+
+/**
+ * Put the key on a failed prompt rewrite. SDK releases up to 0.2.1 do not, and they send one request
+ * only, so its answer alone tells whether the rewrite may have been charged.
+ */
+export function withRewriteKey(error: unknown, idempotencyKey: string): unknown {
+  if (!(error instanceof SparkRayError) || recoveryOf(error).idempotencyKey !== undefined) return error;
+  const refused =
+    error instanceof SparkRayApiError &&
+    ((error.status >= 400 && error.status < 500 && error.status !== 408) ||
+      error.reason === "ENHANCEMENT_FAILED" ||
+      error.reason === "ENHANCEMENT_UNAVAILABLE");
+  return Object.assign(error, { idempotencyKey, outcomeUnknown: !refused });
 }
 
 /**
