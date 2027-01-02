@@ -345,10 +345,15 @@ async function executeLocked(
       if (taskId) item.taskId = taskId;
       // A refusal settles this request, not an earlier one: a 401 or 429 comes before the server looks
       // for the key. It checks the price and the input after that, so if it refuses either, nothing
-      // under this key was or will be charged. A 400 that a proxy wrote proves nothing.
+      // under this key was or will be charged. A proxy's 400 proves nothing and may be JSON as well, so
+      // only the exact pair that the server sends with every 400 on this route counts.
       const checked =
         error instanceof SparkRayPriceChangedError ||
-        (error instanceof SparkRayApiError && error.status === 400 && error.dialect !== "foreign");
+        (error instanceof SparkRayApiError &&
+          error.status === 400 &&
+          error.dialect === "unified" &&
+          error.type === "invalid_request_error" &&
+          error.code === "invalid_request");
       const absent = checked ? outcomeUnknown !== true : outcomeUnknown === false && !doubtful;
       if (taskId || absent) delete item.sent;
       save();

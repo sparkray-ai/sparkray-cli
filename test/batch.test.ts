@@ -183,8 +183,20 @@ const lost = {
     throw new TypeError("fetch failed");
   },
 };
+/** A 400 as the server writes it. */
 const tooLong = {
-  reply: () => Response.json({ error: { message: "prompt is too long" } }, { status: 400 }),
+  reply: () =>
+    Response.json(
+      {
+        error: {
+          message: "prompt is too long",
+          type: "invalid_request_error",
+          code: "invalid_request",
+          param: null,
+        },
+      },
+      { status: 400 },
+    ),
 };
 
 const SIX = ["r1", "r2", "r3", "r4", "r5", "r6"];
@@ -382,11 +394,6 @@ void test("a doubtful row whose input is then refused can be edited, and the bat
   await write("r1", "r2");
   api.faults.set("r1", { ...lost, store: false });
   await run("--concurrency", "1");
-  assert.equal((await saved())[0]!.sent, true);
-
-  // A proxy's own 400 is not an answer from the server, so the row stays protected.
-  api.faults.set("r1", { reply: () => new Response("<h1>Bad Request</h1>", { status: 400 }) });
-  assert.equal((await run("--concurrency", "1")).code, 1);
   assert.equal((await saved())[0]!.sent, true);
 
   // The server looks for the key before it checks the input, so this one says that there is no task.
@@ -618,6 +625,45 @@ for (const [status, code, message] of [
       ["r1", "r2"],
     );
     assert.equal(api.chargedUsd, "0.40");
+  });
+
+for (const body of [
+  "<h1>Bad Request</h1>",
+  { code: 400, message: "Bad Request" },
+  { code: 400, msg: "Bad Request" },
+  { error: { message: "Bad Request" } },
+  { error: { code: 400, message: "Bad Request" } },
+  { error: { code: "BadRequest", message: "Bad Request" } },
+  { error: { type: "invalid_request_error", code: 400, message: "Bad Request" } },
+  { error: { type: "invalid_request_error", code: "400", message: "Bad Request" } },
+  { error: { type: "invalid_request_error", message: "Bad Request" } },
+  { error: { type: "BadRequest", code: "InvalidParameter", message: "Bad Request" } },
+])
+  void test(`a proxy's own 400 does not settle a create whose answer was lost: ${JSON.stringify(body)}`, async (t) => {
+    const { api, run, write, saved } = await setup(t);
+    await write("r1");
+    api.faults.set("r1", lost);
+    await run();
+    assert.equal(api.tasks.length, 1, "the server did accept it");
+
+    const server = api.fetch;
+    const proxy: typeof fetch = async (input, init) =>
+      init?.method === "POST" && String(input).endsWith("/v1/tasks")
+        ? new Response(typeof body === "string" ? body : JSON.stringify(body), { status: 400 })
+        : server(input, init);
+    Object.assign(api, { fetch: proxy });
+    assert.equal((await run()).code, 1);
+    assert.equal((await saved())[0]!.sent, true);
+
+    Object.assign(api, { fetch: server });
+    await write("r1 changed");
+    const edited = await run();
+    assert.equal(edited.code, 2);
+    assert.equal(edited.requests, 0);
+    await write("r1");
+    assert.equal((await run()).code, 0);
+    assert.equal(api.tasks.length, 1);
+    assert.equal(api.chargedUsd, "0.20");
   });
 
 void test("a refused price proves that a doubtful row has no task, so it is quoted again", async (t) => {
