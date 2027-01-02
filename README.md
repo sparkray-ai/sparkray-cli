@@ -199,16 +199,17 @@ sparkray --json wait "$(cat task-id.txt)" > task.json
 
 Results go to stdout; progress, prompts, task IDs and errors go to stderr. With `--json`, stdout is a
 single JSON document and errors are one JSON object on stderr, including `exitCode`, `status`,
-`code`, `reason` and `requestId` when known.
+`code`, `reason` and `requestId` when known. An error about a paid task also has its `taskId` and
+`idempotencyKey` when known. With a `taskId`, use `sparkray wait <task-id>`; do not run the create again.
 
 | Code | Meaning |
 | --- | --- |
 | 0 | Success |
 | 1 | Other error (server error, conflict, unexpected reply) |
 | 2 | Usage error: bad flags or input; nothing was sent |
-| 3 | Authentication or permission: no key, invalid key (401), or the key lacks a permission (403) |
+| 3 | Authentication or permission: no key, invalid key (401), or a refusal (403) |
 | 4 | Insufficient balance or spend cap reached (402) |
-| 5 | Spend refused: no usable quote, pricing unavailable, worst case above `--max-cost`, declined, or no way to confirm. Nothing was created |
+| 5 | Spend refused: no usable quote, pricing unavailable, worst case above `--max-cost`, declined, or no way to confirm. Nothing was created, unless the error has `outcomeUnknown: true` |
 | 6 | Price changed after the quote (409). Nothing was created |
 | 7 | Not found (404; a key only sees its own tasks) or gone (410) |
 | 8 | Rate limited, or too many active tasks (429) |
@@ -224,7 +225,8 @@ single JSON document and errors are one JSON object on stderr, including `exitCo
   network errors, 429 and 5xx (2 retries by default, exponential backoff, `Retry-After` honored).
   400, 401, 402, 403, 404 and 409 are never retried.
   `chat` streams, `audio transcribe` and `webhooks replay` are never retried.
-- A 403 means the key lacks a permission or is restricted. Topping up does not fix it.
+- A 403 means the key lacks a permission or is restricted, or that the account has to verify its email
+  address or cannot use the model. The error says which. Topping up does not fix it.
 - A task that is "being verified" exists. Keep its ID and keep polling; do not resubmit.
 
 ## Webhooks
@@ -290,4 +292,20 @@ sparkray batch run shots.jsonl --max-total-cost 2 --concurrency 4 --state-file s
 The total includes each row's worst case. Resume with the same manifest and state file
 (default `<manifest>.sparkray-state.json`). Keep both private. Accepted IDs are saved before
 waiting. The same ordered manifest always derives the same keys, even after a lost response.
+
+A row whose task fails does not stop the others. The command finishes them, lists the rows that did
+not succeed and exits 10; with `--json`, the error on stderr has every row under `rows`. Other errors,
+such as a low balance or a lost connection, stop new rows from starting. Then run the same command
+again. To continue after a failed row, either:
+
+- add `--retry-failed` to run failed, expired and canceled rows again, or
+- edit the failed rows in the manifest and run the same command.
+
+Both create new paid tasks for those rows only, at a new quote and within `--max-total-cost`. Rows that
+succeeded or are still running keep their tasks. If you edit one of those, or a row whose answer was
+lost, the command stops before creating anything and names the row.
+
+Keep the state file once you have edited a manifest: it is the only record of which rows are paid for.
+Without it, an edited manifest is a new batch and every row is paid for again.
+
 A changed price can stop a replay. Check the original task before starting any new request.

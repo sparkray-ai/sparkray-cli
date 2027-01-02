@@ -11,6 +11,7 @@ import {
 } from "@sparkray/sdk";
 
 import { CliUsageError } from "./exit-codes.js";
+import { accountRefusal } from "./recovery.js";
 
 const MAX_RECORDING_BYTES = 25 * 1024 * 1024;
 const SECRET = /(?:sk-sr-|whsec_sr_)[\w.-]+/i;
@@ -82,7 +83,11 @@ function apiBase(value: string): string {
   return url.href.replace(/\/+$/, "").replace(/\/(?:api\/)?v1$/, "");
 }
 
-function failureMessage(status: number, audio: boolean): string {
+function failureMessage(
+  status: number,
+  audio: boolean,
+  refusal: ReturnType<typeof accountRefusal>,
+): string {
   if (status === 404)
     return audio
       ? "Choose an available speech-to-text model."
@@ -91,6 +96,8 @@ function failureMessage(status: number, audio: boolean): string {
     return audio
       ? "Check that the same key was used with the same recording and options."
       : "Replay conflict. Check the delivery and its destination.";
+  if (status === 403 && refusal === "email") return "Verify your account's email address first.";
+  if (status === 403 && refusal === "model") return "This account cannot use this model.";
   if (status === 403)
     return `Check the key's ${audio ? "run_models" : "manage_webhooks"} permission.`;
   if (status === 401) return "Check your SparkRay API key.";
@@ -162,7 +169,7 @@ export async function submitOnce(
     | {
         text?: unknown;
         code?: unknown;
-        error?: { code?: unknown };
+        error?: { code?: unknown; message?: unknown };
         data?: { id?: unknown; status?: unknown; eventType?: unknown };
       }
     | undefined;
@@ -178,7 +185,7 @@ export async function submitOnce(
     const pending = audio && status === 504 && body?.error?.code === "transcription_pending";
     const message = pending
       ? "Transcription is still processing (transcription_pending). Check sparkray list before retrying. Do not submit a new paid request."
-      : failureMessage(status, audio);
+      : failureMessage(status, audio, accountRefusal(body?.code, body?.error?.message));
     const code = pending
       ? "transcription_pending"
       : typeof body?.code === "number"

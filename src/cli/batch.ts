@@ -7,11 +7,13 @@ import {
   quoteBatch,
   parseUsdNanos,
   formatUsdNanos,
+  SparkRayTaskFailedError,
   type SparkRayClient,
   type QuoteTaskInput,
 } from "@sparkray/sdk";
 import { CliUsageError } from "./exit-codes.js";
 import { loadLocal, saveLocal } from "./local.js";
+import { recoveryOf } from "./recovery.js";
 
 // CSV with RFC-style double-quote escaping, including embedded newlines in quoted JSON.
 function csv(text: string): string[][] {
@@ -81,15 +83,157 @@ export async function manifest(path: string): Promise<QuoteTaskInput[]> {
   });
 }
 
+interface BatchItem {
+  amountUsd: string;
+  worstCaseUsd: string;
+  /** Identifies the row that the price, key and task belong to. Absent in files from 0.2.1. */
+  fingerprint?: string;
+  /** The key of the row's first attempt. It is stored so that editing other rows cannot change it. */
+  key?: string;
+  /** How many times the row has been redone after a failure. */
+  attempt?: number;
+  /** A create was sent with this key and amount, and nothing proves that it was refused. */
+  sent?: boolean;
+  taskId?: string;
+  /** How the task ended, once known. */
+  state?: string;
+  downloads?: string[];
+  directory?: string;
+}
+
 interface BatchState {
+  /** The manifest the batch started from. It does not follow later edits. */
   identity: string;
-  items: {
-    amountUsd: string;
-    worstCaseUsd: string;
-    taskId?: string;
-    downloads?: string[];
-    directory?: string;
-  }[];
+  items: BatchItem[];
+}
+
+export type BatchRowStatus =
+  | "succeeded"
+  | "failed"
+  | "accepted"
+  | "unknown"
+  | "refused"
+  | "not_started";
+
+export interface BatchRowReport {
+  /** Position in the manifest, from 1. */
+  row: number;
+  status: BatchRowStatus;
+  idempotencyKey: string;
+  taskId?: string;
+  state?: string;
+  cost?: string;
+  settled?: boolean;
+  downloads?: string[];
+  error?: unknown;
+}
+
+/** A batch with at least one row that did not succeed. `cause` is the first such row's error. */
+export class CliBatchError extends Error {
+  override name = "CliBatchError";
+  constructor(
+    override readonly cause: unknown,
+    readonly rows: BatchRowReport[],
+    readonly stateFile: string,
+    readonly worstCaseUsd: string,
+  ) {
+    const part = (status: BatchRowStatus, label: string) => {
+      const found = rows.filter((row) => row.status === status).map(({ row }) => row);
+      if (!found.length) return [];
+      const shown = found.slice(0, 10).join(", ") + (found.length > 10 ? ", …" : "");
+      return [`${found.length} ${label} (row${found.length > 1 ? "s" : ""} ${shown})`];
+    };
+    const succeeded = rows.filter((row) => row.status === "succeeded").length;
+    super(
+      [
+        `${succeeded} of ${rows.length} rows succeeded`,
+        ...part("failed", "failed"),
+        ...part("accepted", "accepted but not finished"),
+        ...part("unknown", "sent without a clear answer"),
+        ...part("refused", "refused"),
+        ...part("not_started", "not started"),
+      ].join("; "),
+    );
+  }
+}
+
+const UNSUCCESSFUL: readonly (string | undefined)[] = ["failed", "expired", "canceled"];
+
+const fingerprintOf = (row: QuoteTaskInput) => batchIdentity([row]);
+
+function keyOf({ key, attempt }: BatchItem): string {
+  return attempt ? `${key}-r${attempt}` : key!;
+}
+
+/** Back to a row with nothing submitted. Its price is filled in from a new quote. */
+function unsubmitted(fingerprint: string, key: string, attempt = 0): BatchItem {
+  return { amountUsd: "", worstCaseUsd: "", fingerprint, key, ...(attempt ? { attempt } : {}) };
+}
+
+function checkItem(item: BatchItem): void {
+  const worst = parseUsdNanos(item?.worstCaseUsd);
+  const amount = parseUsdNanos(item?.amountUsd);
+  const text = (value: unknown) =>
+    value === undefined || (typeof value === "string" && value.trim() !== "");
+  if (
+    !worst ||
+    !amount ||
+    amount <= 0n ||
+    worst < amount ||
+    !text(item.taskId) ||
+    !text(item.fingerprint) ||
+    !text(item.key) ||
+    (item.fingerprint === undefined) !== (item.key === undefined) ||
+    (item.attempt !== undefined && (!Number.isInteger(item.attempt) || item.attempt < 1))
+  )
+    throw new CliUsageError("Invalid batch state. Restore the original state file.");
+}
+
+/**
+ * Match a saved batch to the manifest row by row. A row that may already have been paid for keeps
+ * its key and task, and cannot be changed here: a changed row is a new paid task.
+ */
+function resume(previous: BatchState, rows: QuoteTaskInput[], identity: string): BatchState {
+  if (!Array.isArray(previous.items))
+    throw new CliUsageError("Invalid batch state. Restore the original state file.");
+  previous.items.forEach(checkItem);
+  if (previous.items.length !== rows.length)
+    throw new CliUsageError(
+      `This state file belongs to a different manifest: it has ${previous.items.length} rows and the manifest has ${rows.length}. ` +
+        "Put added rows in a separate manifest. Nothing was created.",
+    );
+  const unmarked = previous.items.some((item) => item.fingerprint === undefined);
+  if (unmarked && previous.identity !== identity)
+    throw new CliUsageError(
+      "This state file belongs to a different manifest. It comes from an older version that did not record each row, " +
+        "so there is no telling which rows changed. Restore the original manifest and run it once; after that, " +
+        "failed rows can be edited. Nothing was created.",
+    );
+
+  const blocked: string[] = [];
+  const items = previous.items.map((item, index): BatchItem => {
+    const fingerprint = fingerprintOf(rows[index]!);
+    if (item.fingerprint === undefined) {
+      // The old file does not say whether a row without a task was ever sent, so assume it was.
+      const key = batchRowKey(identity, index);
+      return { ...item, fingerprint, key, ...(item.taskId ? {} : { sent: true }) };
+    }
+    if (item.fingerprint === fingerprint) return item;
+    if (item.taskId && !UNSUCCESSFUL.includes(item.state))
+      blocked.push(
+        `Row ${index + 1} ${item.state === "succeeded" ? "succeeded" : "was accepted"} as task ${item.taskId}.`,
+      );
+    else if (!item.taskId && item.sent)
+      blocked.push(`Row ${index + 1} was sent and may have been accepted.`);
+    return unsubmitted(fingerprint, batchRowKey(identity, index));
+  });
+  if (blocked.length)
+    throw new CliUsageError(
+      `The manifest changed rows that were already submitted. ${blocked.join(" ")} ` +
+        "Running a changed row would create another paid task. Restore these rows, " +
+        "or put the changed versions in a separate manifest. Nothing was created.",
+    );
+  return { identity: previous.identity, items };
 }
 
 export async function executeBatch(
@@ -100,6 +244,7 @@ export async function executeBatch(
     concurrency: number;
     stateFile?: string;
     download?: string;
+    retryFailed?: boolean;
   },
   transport: typeof fetch,
 ) {
@@ -108,71 +253,107 @@ export async function executeBatch(
   const statePath = options.stateFile ?? path + ".sparkray-state.json";
   const identity = batchIdentity(rows);
   const previous = loadLocal(statePath) as unknown as BatchState | undefined;
-  if (
-    previous &&
-    (previous.identity !== identity ||
-      !Array.isArray(previous.items) ||
-      previous.items.length !== rows.length)
-  )
-    throw new CliUsageError("This state file belongs to a different manifest.");
-  // Only unaccepted rows can create new tasks. Always include accepted reservations in the cap,
-  // even if their model is no longer quotable or a temporary upload has since expired.
-  const pending = rows.flatMap((_, index) => (previous?.items[index]?.taskId ? [] : [index]));
-  const plan = pending.length
-    ? await quoteBatch(
-        client,
-        pending.map((index) => rows[index]!),
-        { concurrency: options.concurrency },
-      )
-    : { items: [] };
-  const quotes = new Map(pending.map((index, i) => [index, plan.items[i]!]));
+  const state: BatchState = previous
+    ? resume(previous, rows, identity)
+    : {
+        identity,
+        items: rows.map((row, index) =>
+          unsubmitted(fingerprintOf(row), batchRowKey(identity, index)),
+        ),
+      };
+  const { items } = state;
 
-  const state: BatchState = previous ?? {
-    identity,
-    items: plan.items.map(({ amountUsd, worstCaseUsd }) => ({ amountUsd, worstCaseUsd })),
+  if (options.retryFailed) {
+    // A state file may hold a task whose end was never seen. Reading it is free.
+    const unseen = items.filter((item) => item.taskId && !item.state);
+    for (let i = 0; i < unseen.length; i += options.concurrency)
+      await Promise.all(
+        unseen.slice(i, i + options.concurrency).map(async (item) => {
+          const task = await client.getTask(item.taskId!);
+          if (UNSUCCESSFUL.includes(task.state)) item.state = task.state;
+        }),
+      );
+    for (const [index, item] of items.entries())
+      if (item.taskId && UNSUCCESSFUL.includes(item.state))
+        items[index] = unsubmitted(item.fingerprint!, item.key!, (item.attempt ?? 0) + 1);
+  }
+
+  // Only rows without a task can create one. Always include accepted reservations in the cap,
+  // even if their model is no longer quotable or a temporary upload has since expired.
+  const quoteRows = async (indexes: number[]) => {
+    if (!indexes.length) return [];
+    const plan = await quoteBatch(
+      client,
+      indexes.map((index) => rows[index]!),
+      { concurrency: options.concurrency },
+    );
+    return indexes.map((index, i) => ({ index, item: items[index]!, quote: plan.items[i]! }));
   };
-  let total = 0n;
-  for (const [index, item] of state.items.entries()) {
-    const quote = quotes.get(index);
-    const previousWorst = parseUsdNanos(item.worstCaseUsd);
-    const previousAmount = parseUsdNanos(item.amountUsd);
-    if (
-      !previousWorst ||
-      !previousAmount ||
-      previousAmount <= 0n ||
-      previousWorst < previousAmount ||
-      (item.taskId !== undefined && (typeof item.taskId !== "string" || !item.taskId.trim()))
-    )
-      throw new CliUsageError("Invalid batch state. Restore the original state file.");
-    if (quote && quote.amountUsd !== item.amountUsd)
+  const open = [...items.keys()].filter((index) => !items[index]!.taskId);
+  for (const { index, item, quote } of await quoteRows(open.filter((i) => !items[i]!.sent))) {
+    if (item.amountUsd && item.amountUsd !== quote.amountUsd)
       throw new CliUsageError(
         `Row ${index + 1} changed price. Verify the original request before retrying.`,
       );
-    if (quote && parseUsdNanos(quote.worstCaseUsd)! > previousWorst)
+    item.amountUsd = quote.amountUsd;
+    if (!item.worstCaseUsd || parseUsdNanos(quote.worstCaseUsd)! > parseUsdNanos(item.worstCaseUsd)!)
       item.worstCaseUsd = quote.worstCaseUsd;
-    total += parseUsdNanos(item.worstCaseUsd)!;
   }
+  // A row that may already be accepted is sent again at its original price, whatever it costs now.
+  // The quote only keeps the cap honest, so failing to get one must not block the recovery.
+  for (const { item, quote } of await quoteRows(open.filter((i) => items[i]!.sent)).catch(() => []))
+    if (parseUsdNanos(quote.worstCaseUsd)! > parseUsdNanos(item.worstCaseUsd)!)
+      item.worstCaseUsd = quote.worstCaseUsd;
+
+  const total = items.reduce((sum, item) => sum + parseUsdNanos(item.worstCaseUsd)!, 0n);
   const worstCaseUsd = formatUsdNanos(total);
   evaluateQuote({ amountUsd: worstCaseUsd }, { maxCostUsd: options.maxTotalCost });
-  saveLocal(statePath, state);
-  async function execute(index: number) {
-    const item = state.items[index]!;
-    if (!item.taskId) {
+  const save = () => saveLocal(statePath, state);
+  save();
+
+  async function submit(index: number): Promise<string> {
+    const item = items[index]!;
+    // Saved first: if this process dies before the answer, the next run knows a task may exist.
+    item.sent = true;
+    save();
+    try {
       const created = await client.createTask(
         { ...rows[index]!, expectedCost: item.amountUsd },
-        { idempotencyKey: batchRowKey(identity, index) },
+        { idempotencyKey: keyOf(item) },
       );
       item.taskId = created.taskId;
-      saveLocal(statePath, state);
+    } catch (error) {
+      const { taskId, outcomeUnknown } = recoveryOf(error);
+      if (taskId) item.taskId = taskId;
+      if (taskId || outcomeUnknown === false) delete item.sent;
+      save();
+      throw error;
     }
-    const task = await client.waitForTask(item.taskId, { throwOnFailure: true });
+    delete item.sent;
+    save();
+    return item.taskId;
+  }
+
+  async function execute(index: number) {
+    const item = items[index]!;
+    const taskId = item.taskId ?? (await submit(index));
+    const end = (ended: string) => {
+      if (item.state === ended) return;
+      item.state = ended;
+      save();
+    };
+    const task = await client.waitForTask(taskId, { throwOnFailure: true }).catch((error) => {
+      if (error instanceof SparkRayTaskFailedError) end(error.state);
+      throw error;
+    });
+    end(task.state);
     if (options.download && item.directory !== resolve(options.download)) {
       item.downloads = await client.downloadOutputs(task, options.download, transport);
       item.directory = resolve(options.download);
-      saveLocal(statePath, state);
+      save();
     }
     return {
-      taskId: item.taskId,
+      taskId,
       state: task.state,
       cost: task.cost,
       settled: task.settled,
@@ -180,10 +361,10 @@ export async function executeBatch(
     };
   }
   const tasks = new Array<Awaited<ReturnType<typeof execute>>>(rows.length);
+  const errors = new Map<number, unknown>();
   const limit = Math.max(1, Math.min(options.concurrency, rows.length));
   let next = 0;
   let stopped = false;
-  let firstError: { index: number; reason: unknown } | undefined;
 
   async function worker() {
     while (!stopped && next < rows.length) {
@@ -191,15 +372,41 @@ export async function executeBatch(
       try {
         tasks[index] = await execute(index);
       } catch (reason) {
-        stopped = true;
-        if (!firstError || index < firstError.index) {
-          firstError = { index, reason };
-        }
+        errors.set(index, reason);
+        // A task that failed says nothing about the other rows. Anything else may affect them all.
+        if (!(reason instanceof SparkRayTaskFailedError)) stopped = true;
       }
     }
   }
 
   await Promise.allSettled(Array.from({ length: limit }, worker));
-  if (firstError) throw firstError.reason;
-  return { stateFile: statePath, worstCaseUsd, tasks };
+  if (!errors.size) return { stateFile: statePath, worstCaseUsd, tasks };
+  const report = items.map((item, index): BatchRowReport => {
+    const error = errors.get(index);
+    const task = error instanceof SparkRayTaskFailedError ? error.task : tasks[index];
+    const status: BatchRowStatus = item.taskId
+      ? UNSUCCESSFUL.includes(item.state)
+        ? "failed"
+        : item.state === "succeeded"
+          ? "succeeded"
+          : "accepted"
+      : item.sent
+        ? "unknown"
+        : error
+          ? "refused"
+          : "not_started";
+    return {
+      row: index + 1,
+      status,
+      idempotencyKey: keyOf(item),
+      ...(item.taskId ? { taskId: item.taskId } : {}),
+      ...(item.state ? { state: item.state } : {}),
+      ...(task?.cost === undefined ? {} : { cost: task.cost }),
+      ...(task?.settled === undefined ? {} : { settled: task.settled }),
+      ...(item.downloads ? { downloads: item.downloads } : {}),
+      ...(error === undefined ? {} : { error }),
+    };
+  });
+  const first = errors.get(Math.min(...errors.keys()));
+  throw new CliBatchError(first, report, statePath, worstCaseUsd);
 }

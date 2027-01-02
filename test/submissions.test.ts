@@ -294,3 +294,23 @@ void test("unclear responses never leak secrets, report success or trigger anoth
     }
   }
 });
+
+void test("a 403 about the account does not ask for another key permission", async (t) => {
+  const { audio, replay, run } = await fixture(t);
+  for (const [args, body, advice] of [
+    [
+      audio,
+      { error: { code: "forbidden", message: "This model isn't available on this account." } },
+      /This account cannot use this model\./,
+    ],
+    [replay, { code: 40310, msg: "Please verify your email." }, /Verify your account's email address first\./],
+  ] as const) {
+    const result = await run([...args], Response.json(body, { status: 403 }));
+    assert.equal(result.exit, EXIT.AUTH);
+    assert.equal(result.calls.length, 1);
+    assert.match(result.stderr, advice);
+    assert.doesNotMatch(result.stderr, /permission/);
+  }
+  const missing = await run(audio, Response.json({ error: { code: "forbidden" } }, { status: 403 }));
+  assert.match(missing.stderr, /run_models permission/);
+});

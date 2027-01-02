@@ -20,6 +20,7 @@ import {
 import type { Asset, AssetList, ServiceStatus, TaskRecord, UploadContentType } from "@sparkray/sdk";
 
 import { CliSpendRefusedError, CliUsageError, isMissingApiKeyError } from "./exit-codes.js";
+import { accountRefusal, recoveryOf } from "./recovery.js";
 
 export { isMissingApiKeyError };
 
@@ -167,6 +168,14 @@ function describeApiKeyState(env: NodeJS.ProcessEnv): string {
 
 /** A 403 is never a balance problem; the SDK already tells its causes apart. */
 function describeForbidden(error: SparkRayApiError): string {
+  switch (accountRefusal(error.code, error.message)) {
+    case "email":
+      return "Next: verify your account's email address at https://sparkray.ai/console, then run the command again. Changing the key does not help.";
+    case "model":
+      return "Next: this account cannot use this model. `sparkray models list` shows the models you can call. Changing the key does not help.";
+    default:
+      break;
+  }
   if (error instanceof SparkRayPermissionError) {
     switch (error.kind) {
       case "model_not_allowed":
@@ -223,6 +232,9 @@ export function describeNextStep(
     return "Next: nothing was created. Quote again with `sparkray quote` and decide on the new price; the CLI never resubmits at a higher price.";
   }
   if (error instanceof SparkRayPricingUnavailableError) {
+    if (recoveryOf(error).outcomeUnknown) {
+      return "Next: pricing is temporarily unavailable. Try the same request again shortly.";
+    }
     return "Next: pricing is temporarily unavailable, so nothing was created. Try again shortly.";
   }
   if (error instanceof SparkRayConcurrencyLimitError) {

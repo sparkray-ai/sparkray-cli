@@ -37,7 +37,7 @@ import {
   type TaskState,
   type UsageOptions,
 } from "@sparkray/sdk";
-import { executeBatch, manifest } from "./batch.js";
+import { CliBatchError, executeBatch, manifest, type BatchRowReport } from "./batch.js";
 import { hiddenKey, loadLocal, saveLocal } from "./local.js";
 import { CliSpendRefusedError, CliUsageError, EXIT, exitCodeFor } from "./exit-codes.js";
 import {
@@ -59,6 +59,7 @@ import {
   type CliIo,
   type InputFlags,
 } from "./io.js";
+import { accountRefusal, recoveryOf } from "./recovery.js";
 import {
   confirmSpend,
   describeQuote,
@@ -126,6 +127,8 @@ interface CliErrorDetails {
   taskId?: string;
   /** The idempotency key that went with that acceptance: only replaying it returns the same task. */
   idempotencyKey?: string;
+  /** Whether a failed create may still have made a task; absent when that is not known. */
+  outcomeUnknown?: boolean;
   /** A recovery command that can be pasted straight back into the terminal. */
   recover?: string;
   state?: string;
@@ -136,6 +139,10 @@ interface CliErrorDetails {
   worstCaseUsd?: string;
   maxCostUsd?: string;
   partialText?: string;
+  /** `batch run`: where every row stands, and the file to resume from. */
+  summary?: string;
+  stateFile?: string;
+  rows?: Array<Omit<BatchRowReport, "error"> & { error?: CliErrorDetails }>;
 }
 
 /**
@@ -289,6 +296,12 @@ function taskWaitOptions(options: WaitFlags): {
   };
 }
 
+/** Older SDK releases word an account-level 403 as a missing key permission. Show the reply itself. */
+function apiErrorMessage(error: SparkRayApiError): string {
+  if (error.status !== 403 || !accountRefusal(error.code, error.message)) return error.message;
+  return /^this key lacks the \w+ permission \((.*)\)$/s.exec(error.message)?.[1] ?? error.message;
+}
+
 /** The quote check without its bigint fields, which JSON cannot carry. */
 function checkJson(check: QuoteCheck): Record<string, string> {
   return {
@@ -299,6 +312,31 @@ function checkJson(check: QuoteCheck): Record<string, string> {
 }
 
 function describeError(error: unknown): CliErrorDetails {
+  const details = describeKnownError(error);
+  const { taskId, idempotencyKey, outcomeUnknown } = recoveryOf(error);
+  return {
+    ...details,
+    ...(taskId === undefined || details.taskId !== undefined
+      ? {}
+      : { taskId, recover: `sparkray wait ${taskId}` }),
+    ...(idempotencyKey === undefined ? {} : { idempotencyKey }),
+    ...(outcomeUnknown === undefined ? {} : { outcomeUnknown }),
+  };
+}
+
+function describeKnownError(error: unknown): CliErrorDetails {
+  if (error instanceof CliBatchError) {
+    return {
+      ...describeError(error.cause),
+      summary: error.message,
+      stateFile: error.stateFile,
+      worstCaseUsd: error.worstCaseUsd,
+      rows: error.rows.map(({ error: reason, ...row }) => ({
+        ...row,
+        ...(reason === undefined ? {} : { error: describeError(reason) }),
+      })),
+    };
+  }
   if (error instanceof SubmissionError) {
     return {
       ...describeError(error.cause),
@@ -322,7 +360,7 @@ function describeError(error: unknown): CliErrorDetails {
   }
   if (error instanceof SparkRayApiError) {
     return {
-      error: error.message,
+      error: apiErrorMessage(error),
       type: error.name,
       exitCode,
       status: error.status,
@@ -715,12 +753,19 @@ export function createCli(dependencies: CliDependencies = {}): Command {
     .option("--concurrency <count>", "parallel tasks (1–64)", integer, 4)
     .option("--state-file <path>", "checkpoint path (default: beside manifest)")
     .option("--download <dir>", "save all available output files")
+    .option("--retry-failed", "run failed, expired and canceled rows again as new paid tasks")
     .action(async (path: string, options: Parameters<typeof executeBatch>[2]) => {
       if (options.concurrency < 1 || options.concurrency > 64) throw new CliUsageError("Concurrency must be 1–64.");
       parseMaxCost(options.maxTotalCost);
-      const result = await executeBatch(client(), path, options, fetchImplementation);
+      const printRow = (row: { taskId?: string; state?: string; downloads?: string[] | undefined }) =>
+        io.stdout(`${row.taskId}  ${row.state}  ${row.downloads?.join(" ") ?? ""}\n`);
+      const result = await executeBatch(client(), path, options, fetchImplementation).catch((error) => {
+        if (error instanceof CliBatchError && !json())
+          error.rows.filter((row) => row.status === "succeeded").forEach(printRow);
+        throw error;
+      });
       if (json()) return outputValue(result, true, io);
-      for (const task of result.tasks) io.stdout(`${task.taskId}  ${task.state}  ${task.downloads?.join(" ") ?? ""}\n`);
+      result.tasks.forEach(printRow);
       io.stdout(`Worst case USD ${result.worstCaseUsd}. State saved to ${result.stateFile}\n`);
     });
 
@@ -1140,7 +1185,7 @@ export function createCli(dependencies: CliDependencies = {}): Command {
         if (json()) outputValue({ valid: true, ...verified }, true, io);
         else {
           io.stdout(
-            `Valid: ${verified.event.event}${verified.taskId ? ` for ${verified.taskId}` : ""}. Re-read the task with \`sparkray get\` for the authoritative record.\n`,
+            `Valid: ${verified.event.event}${verified.taskId ? ` for ${verified.taskId}. Re-read the task with \`sparkray get\` for the authoritative record` : ""}.\n`,
           );
         }
       },
@@ -1327,6 +1372,35 @@ export function createCli(dependencies: CliDependencies = {}): Command {
   return program;
 }
 
+/** The rows that need attention, then what to do about them. */
+function describeBatchFailure(error: CliBatchError, env: NodeJS.ProcessEnv): string[] {
+  const lines = error.rows
+    .filter((row) => row.error !== undefined)
+    .map((row) => {
+      const { error: message, requestId } = describeError(row.error);
+      const facts = [row.status.replace("_", " "), row.taskId && `task ${row.taskId}`].filter(Boolean);
+      return `Row ${row.row} (${facts.join(", ")}): ${message}${requestId ? ` (request ${requestId})` : ""}`;
+    });
+  lines.push(`State saved to ${error.stateFile}`);
+  const other = error.rows.find((row) => row.error !== undefined && row.status !== "failed")?.error;
+  if (other instanceof SparkRayApiError) {
+    const next = describeNextStep(other, env);
+    if (next) lines.push(next);
+  }
+  if (other !== undefined) {
+    lines.push(
+      "Run the same command again to continue. Rows that were already accepted are picked up, not paid for again." +
+        (error.rows.some((row) => row.status === "refused") ? " A refused row can be edited first." : ""),
+    );
+  }
+  if (error.rows.some((row) => row.status === "failed")) {
+    lines.push(
+      "To run the failed rows again as new paid tasks, add --retry-failed, or edit those rows and run the command again. Other rows are left as they are.",
+    );
+  }
+  return lines;
+}
+
 /** The command already reported the failure without exposing sensitive details. */
 class CliReportedFailure extends Error {
   constructor(readonly exitCode: number) {
@@ -1362,7 +1436,9 @@ export async function runCli(
       return details.exitCode;
     }
     io.stderr(
-      `Error: ${details.error}${details.requestId ? ` (request ${details.requestId})` : ""}\n`,
+      error instanceof CliBatchError
+        ? `Error: ${error.message}\n`
+        : `Error: ${details.error}${details.requestId ? ` (request ${details.requestId})` : ""}\n`,
     );
     if (error instanceof SubmissionError) {
       io.stderr(`Idempotency-Key: ${error.idempotencyKey}\n`);
@@ -1378,7 +1454,22 @@ export async function runCli(
             : ""),
       );
     }
+    if (error instanceof CliBatchError) {
+      for (const line of describeBatchFailure(error, io.env)) io.stderr(`${line}\n`);
+      return details.exitCode;
+    }
     const cause = error instanceof TaskAcceptedButWaitFailedError ? error.cause : error;
+    if (cause === error && details.idempotencyKey !== undefined) {
+      io.stderr(
+        details.taskId === undefined
+          ? `Idempotency-Key: ${details.idempotencyKey}\n` +
+              (details.outcomeUnknown === false
+                ? ""
+                : `To send the same request again without a second task, reuse --idempotency-key ${details.idempotencyKey}.\n`)
+          : `Task ${details.taskId} exists and may still be running. Do not run the create again.\n` +
+              `Resume: sparkray wait ${details.taskId}\n`,
+      );
+    }
     if (cause instanceof SparkRayTaskFailedError) {
       for (const line of describeTask(cause.task)) io.stderr(`${line}\n`);
     }

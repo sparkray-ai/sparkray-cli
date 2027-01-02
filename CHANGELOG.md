@@ -1,5 +1,32 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `batch run --retry-failed` runs failed, expired and canceled rows again as new paid tasks, with a new
+  quote and within `--max-total-cost`. Other rows are left as they are.
+- Errors show the task ID and idempotency key whenever the SDK reports them, in both output modes.
+  `--json` also has `outcomeUnknown` for a failed create.
+
+### Changed
+
+- `batch run` keeps going when a row's task fails, then reports every row and exits 10 as before. With
+  `--json` the error gains `summary`, `stateFile`, `worstCaseUsd` and `rows`.
+- The batch state file records each row. A failed row can be edited in the manifest and run again
+  without giving the other rows new keys. Editing a row that succeeded, was accepted, or may have been
+  accepted is refused before any request.
+- State files from 0.2.1 and earlier still resume. Run the unchanged manifest once before editing it.
+
+### Fixed
+
+- One failed row no longer blocks a batch for good, and fixing it no longer pays again for rows that had
+  already succeeded.
+- A row whose create got no answer is sent again with its first key and price, even if the price has
+  changed since.
+- A 403 for an unverified email or for a model the account cannot use no longer suggests changing the
+  key's permissions.
+
 ## 0.2.1 — 2026-12-26
 
 ### Changed
