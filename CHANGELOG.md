@@ -28,7 +28,8 @@
 - One failed row no longer blocks a batch for good, and fixing it no longer pays again for rows that had
   already succeeded.
 - A row whose create got no answer is sent again with its first key and price, even if the price has
-  changed since. It stays protected from edits when that second try is refused for another reason.
+  changed since. It stays protected from edits until the server returns its task or refuses its price or
+  input.
 - A 403 for an unverified email or for a model the account cannot use no longer suggests changing the
   key's permissions.
 

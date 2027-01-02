@@ -31,10 +31,12 @@ export function recoveryOf(error: unknown): RecoveryDetails {
  * only, so its answer alone tells whether the rewrite may have been charged.
  */
 export function withRewriteKey(error: unknown, idempotencyKey: string): unknown {
-  if (!(error instanceof SparkRayError) || recoveryOf(error).idempotencyKey !== undefined) return error;
+  if (!(error instanceof SparkRayError) || recoveryOf(error).idempotencyKey !== undefined)
+    return error;
   const refused =
     error instanceof SparkRayApiError &&
-    ((error.status >= 400 && error.status < 500 && error.status !== 408) ||
+    // A 409 means that the first rewrite with this key may still be running, and charged later.
+    ((error.status >= 400 && error.status < 500 && error.status !== 408 && error.status !== 409) ||
       error.reason === "ENHANCEMENT_FAILED" ||
       error.reason === "ENHANCEMENT_UNAVAILABLE");
   return Object.assign(error, { idempotencyKey, outcomeUnknown: !refused });

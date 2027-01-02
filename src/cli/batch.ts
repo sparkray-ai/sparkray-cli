@@ -7,6 +7,7 @@ import {
   quoteBatch,
   parseUsdNanos,
   formatUsdNanos,
+  SparkRayApiError,
   SparkRayPriceChangedError,
   SparkRayTaskFailedError,
   type SparkRayClient,
@@ -343,11 +344,12 @@ async function executeLocked(
       const { taskId, outcomeUnknown } = recoveryOf(error);
       if (taskId) item.taskId = taskId;
       // A refusal settles this request, not an earlier one: a 401 or 429 comes before the server looks
-      // for the key. The price is checked after that, so a price refusal means the key has no task.
-      const absent =
-        error instanceof SparkRayPriceChangedError
-          ? outcomeUnknown !== true
-          : outcomeUnknown === false && !doubtful;
+      // for the key. It checks the price and the input after that, so if it refuses either, nothing
+      // under this key was or will be charged. A 400 that a proxy wrote proves nothing.
+      const checked =
+        error instanceof SparkRayPriceChangedError ||
+        (error instanceof SparkRayApiError && error.status === 400 && error.dialect !== "foreign");
+      const absent = checked ? outcomeUnknown !== true : outcomeUnknown === false && !doubtful;
       if (taskId || absent) delete item.sent;
       save();
       throw error;

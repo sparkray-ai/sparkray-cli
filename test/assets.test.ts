@@ -386,10 +386,12 @@ void test("a failed prompt enhance shows the key it was sent with", async () => 
   assert.notEqual(next, sent);
   assert.match(h.stderr.join(""), new RegExp(`Idempotency-Key: ${next}\\n.*reuse --idempotency-key ${next}\\.`));
 
-  // These two say that nothing was charged, and that key can only answer 409 from now on.
+  // Nothing was charged, and this key can only answer 409 from now on.
   const failed = harness([
     offer(),
     refused(503, 50302, "Prompt enhancement failed. You were not charged.", "ENHANCEMENT_FAILED"),
+    offer(),
+    refused(409, 40900, "request does not match the saved operation", "CONFLICT"),
     offer(),
     refused(409, 40900, "request does not match the saved operation", "CONFLICT"),
   ]);
@@ -400,5 +402,11 @@ void test("a failed prompt enhance shows the key it was sent with", async () => 
   failed.stderr.length = 0;
   assert.notEqual(await failed.run(...again), 0);
   assert.match(failed.stderr.join(""), /still running, or it failed without a charge/);
-  assert.doesNotMatch(failed.stderr.join(""), /sparkray get|reuse --idempotency-key/);
+  assert.doesNotMatch(failed.stderr.join(""), /sparkray get/);
+  // The first rewrite may still finish and be charged, so a 409 settles nothing.
+  assert.notEqual(await failed.run(...again, "--json"), 0);
+  const conflict = JSON.parse(failed.stderr.at(-1)!);
+  assert.equal(conflict.status, 409);
+  assert.equal(conflict.outcomeUnknown, true);
+  assert.equal(conflict.idempotencyKey, "rewrite-1");
 });

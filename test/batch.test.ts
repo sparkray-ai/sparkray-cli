@@ -176,6 +176,17 @@ async function setup(t: TestContext) {
   };
 }
 
+/** The server accepts the create, but its answer never arrives. */
+const lost = {
+  store: true,
+  reply: () => {
+    throw new TypeError("fetch failed");
+  },
+};
+const tooLong = {
+  reply: () => Response.json({ error: { message: "prompt is too long" } }, { status: 400 }),
+};
+
 const SIX = ["r1", "r2", "r3", "r4", "r5", "r6"];
 
 void test("six rows, one fails: resuming, a new state file and editing that row never pay twice", async (t) => {
@@ -355,19 +366,42 @@ void test("changing a row that was submitted is stopped before any request, and 
 });
 
 void test("a row that was clearly refused can be fixed in place", async (t) => {
-  const { api, run, write, saved } = await setup(t);
+  const { api, run, write } = await setup(t);
   await write("r1", "r2");
-  api.faults.set("r2", {
-    reply: () => Response.json({ error: { message: "prompt is too long" } }, { status: 400 }),
-  });
+  api.faults.set("r2", tooLong);
   await run("--concurrency", "1");
-  // SDK releases up to 0.2.1 cannot say that every attempt was refused, so the row stays protected.
-  const knowsRefusals = (await saved())[1]!.sent === undefined;
   await write("r1", "r2 short");
   const second = await run();
-  assert.equal(second.code, knowsRefusals ? 0 : 2);
-  assert.equal(second.newTasks, knowsRefusals ? 1 : 0);
-  assert.equal(api.chargedUsd, knowsRefusals ? "0.40" : "0.20");
+  assert.equal(second.code, 0, second.err);
+  assert.equal(second.newTasks, 1);
+  assert.equal(api.chargedUsd, "0.40");
+});
+
+void test("a doubtful row whose input is then refused can be edited, and the batch finishes", async (t) => {
+  const { api, run, write, saved } = await setup(t);
+  await write("r1", "r2");
+  api.faults.set("r1", { ...lost, store: false });
+  await run("--concurrency", "1");
+  assert.equal((await saved())[0]!.sent, true);
+
+  // A proxy's own 400 is not an answer from the server, so the row stays protected.
+  api.faults.set("r1", { reply: () => new Response("<h1>Bad Request</h1>", { status: 400 }) });
+  assert.equal((await run("--concurrency", "1")).code, 1);
+  assert.equal((await saved())[0]!.sent, true);
+
+  // The server looks for the key before it checks the input, so this one says that there is no task.
+  api.faults.set("r1", tooLong);
+  const refused = await run("--concurrency", "1");
+  assert.equal(refused.code, 1);
+  const { rows } = JSON.parse(refused.err) as { rows: Array<{ status: string }> };
+  assert.equal(rows[0]!.status, "refused");
+  assert.equal((await saved())[0]!.sent, undefined);
+
+  await write("r1 short", "r2");
+  const last = await run();
+  assert.equal(last.code, 0, last.err);
+  assert.deepEqual(api.tasks.map((task) => task.prompt).sort(), ["r1 short", "r2"]);
+  assert.equal(api.chargedUsd, "0.40");
 });
 
 void test("a state file from 0.2.1 resumes with the same keys and never repeats a paid row", async (t) => {
@@ -544,13 +578,6 @@ void test("a 403 about the account does not send people to the key's permissions
   });
   assert.match((await runWithError(missing)).err, /give this key the permission named above/);
 });
-
-const lost = {
-  store: true,
-  reply: () => {
-    throw new TypeError("fetch failed");
-  },
-};
 
 for (const [status, code, message] of [
   [429, "rate_limit_exceeded", "too many requests"],

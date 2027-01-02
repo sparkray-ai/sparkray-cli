@@ -307,15 +307,15 @@ again. To continue after a failed row, either:
 Both create new paid tasks for those rows only, at a new quote and within `--max-total-cost`. Rows that
 succeeded or are still running keep their tasks. If you edit one of those, or a row whose answer was
 lost, the command stops before creating anything and names the row. A row whose answer was lost stays
-protected until the server returns its task or refuses its price, even if a later try fails with a 401
-or 429.
+protected until the server returns its task, or refuses its price or its input (400). A 401 or 429 on a
+later try does not change that.
 
 Keep the state file once you have edited a manifest: it is the only record of which rows are paid for.
 Without it, an edited manifest is a new batch and every row is paid for again.
 
 Rows that were never sent take the current price on each run, within `--max-total-cost`. A row that was
-sent keeps its first price. If the server refuses that price, no task was made for the row, and the next
-run quotes it again.
+sent keeps its first price. If the server refuses that price or the input, nothing was charged for the
+row: the next run quotes it again, and you can edit it first.
 
 Only one run can use a state file at a time. It holds `<state file>.lock` while it works, and a second
 run stops before creating anything. If a run is killed, the next one takes over its lock. When the
